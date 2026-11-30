@@ -20,7 +20,9 @@ public:
     void close();
     bool active() const;
     void recenter();
+    void recenterPanel();
     bool frame(Renderer& renderer, const Media& media, ViewSettings& view,
+               const VrUi::PanelLayout& panelLayout,
                const std::function<void(VrCommand)>& input,
                const std::function<VrUi::Surface()>& surface,
                const std::function<void(const VrUi::Pointer&)>& point,

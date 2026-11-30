@@ -24,6 +24,13 @@ void xrCheck(XrInstance instance, XrResult result, const char* context) {
 
 XMFLOAT4 rotation(const XrQuaternionf& q) { return {q.x, q.y, q.z, q.w}; }
 
+XrVector3f panelPosition(const XrPosef& anchor, const XMFLOAT3& relative) {
+    const auto q = rotation(anchor.orientation);
+    XMFLOAT3 offset;
+    XMStoreFloat3(&offset, XMVector3Rotate(XMLoadFloat3(&relative), XMLoadFloat4(&q)));
+    return {anchor.position.x + offset.x, anchor.position.y + offset.y, anchor.position.z + offset.z};
+}
+
 struct Swapchain {
     XrSwapchain handle = XR_NULL_HANDLE;
     UINT width = 0, height = 0;
@@ -47,7 +54,8 @@ struct Vr::State {
     VrUi::FileGesture fileGesture;
     unsigned pointingHand = 1;
     int capturedPointer = -1;
-    int capturedTrigger = -1;
+    int capturedButton = -1;
+    bool captureWithTrigger = false;
     std::array<Swapchain, 2> eyes{};
     Swapchain menuSurface;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -55,6 +63,7 @@ struct Vr::State {
     bool pendingCenter = true;
     VrUi::Surface placedSurface = VrUi::Surface::None;
     XrPosef panel = identity;
+    std::optional<XrPosef> fullPanelAnchor;
     int grabbing = -1;
     int stickStep = 0;
     std::chrono::steady_clock::time_point repeatAt{};
@@ -164,13 +173,14 @@ struct Vr::State {
         session = XR_NULL_HANDLE;
         running = false;
         placedSurface = VrUi::Surface::None;
+        fullPanelAnchor.reset();
         triggerHeld.fill(false);
         gripHeld.fill(false);
         confirmPress = {};
         fileGesture = {};
         pointingHand = 1;
         capturedPointer = -1;
-        capturedTrigger = -1;
+        capturedButton = -1;
         grabbing = -1;
         stickStep = 0;
     }
@@ -220,8 +230,13 @@ struct Vr::State {
         return {swap.handle, {{0, 0}, {static_cast<int32_t>(swap.width), static_cast<int32_t>(swap.height)}}, 0};
     }
 
-    bool placePanel(XrTime time, VrUi::Surface surface) {
-        if (placedSurface == surface) return true;
+    bool placePanel(XrTime time, VrUi::Surface surface, const VrUi::PanelLayout& layout) {
+        if (surface == VrUi::Surface::Full && fullPanelAnchor) {
+            panel = {fullPanelAnchor->orientation, panelPosition(*fullPanelAnchor, layout.position)};
+            placedSurface = surface;
+            return true;
+        }
+        if (surface == VrUi::Surface::Timeline && placedSurface == surface) return true;
         XrSpaceLocation head{XR_TYPE_SPACE_LOCATION};
         constexpr auto poseValid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         if (XR_FAILED(xrLocateSpace(viewer, local, time, &head)) || (head.locationFlags & poseValid) != poseValid) return false;
@@ -230,31 +245,44 @@ struct Vr::State {
         const float heading = std::atan2(-XMVectorGetX(forward), -XMVectorGetZ(forward));
         const auto level = XMQuaternionRotationRollPitchYaw(0, heading, 0);
         XMFLOAT4 orientation;
-        XMFLOAT3 offset;
         XMStoreFloat4(&orientation, level);
-        const bool timeline = surface == VrUi::Surface::Timeline;
-        XMStoreFloat3(&offset, XMVector3Rotate(XMVectorSet(0, timeline ? -.49f : -.12f, -2.f, 0), level));
-        panel.orientation = {orientation.x, orientation.y, orientation.z, orientation.w};
-        panel.position = {head.pose.position.x + offset.x, head.pose.position.y + offset.y, head.pose.position.z + offset.z};
+        const XrPosef anchor{{orientation.x, orientation.y, orientation.z, orientation.w}, head.pose.position};
+        if (surface == VrUi::Surface::Full) fullPanelAnchor = anchor;
+        panel = {anchor.orientation, panelPosition(anchor, surface == VrUi::Surface::Full ?
+            layout.position : XMFLOAT3{0, -.49f, -2.f})};
         placedSurface = surface;
         return true;
     }
 
-    std::optional<XMFLOAT2> pointAtPanel(unsigned hand, XrTime time, bool insidePanel = true) const {
+    std::optional<VrUi::PanelRay> panelRay(unsigned hand, XrTime time) const {
         XrSpaceLocation aim{XR_TYPE_SPACE_LOCATION};
         constexpr auto poseValid = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         if (XR_FAILED(xrLocateSpace(aims[hand], local, time, &aim)) || (aim.locationFlags & poseValid) != poseValid)
             return std::nullopt;
-        const auto panelRotation = rotation(panel.orientation);
+        const auto& anchor = placedSurface == VrUi::Surface::Full ? *fullPanelAnchor : panel;
+        const auto panelRotation = rotation(anchor.orientation);
         const auto aimRotation = rotation(aim.pose.orientation);
-        const auto position = XMVectorSet(aim.pose.position.x - panel.position.x, aim.pose.position.y - panel.position.y,
-            aim.pose.position.z - panel.position.z, 0);
+        const auto position = XMVectorSet(aim.pose.position.x - anchor.position.x, aim.pose.position.y - anchor.position.y,
+            aim.pose.position.z - anchor.position.z, 0);
         const auto direction = XMVector3Rotate(XMVectorSet(0, 0, -1, 0), XMLoadFloat4(&aimRotation));
         const auto inverse = XMQuaternionConjugate(XMLoadFloat4(&panelRotation));
-        return VrUi::aim(XMVector3Rotate(position, inverse), XMVector3Rotate(direction, inverse), insidePanel, placedSurface);
+        VrUi::PanelRay ray;
+        XMStoreFloat3(&ray.origin, XMVector3Rotate(position, inverse));
+        XMStoreFloat3(&ray.direction, XMVector3Rotate(direction, inverse));
+        return ray;
     }
 
-    std::optional<XMFLOAT2> readCommands(XrTime time, ViewSettings& view, const std::function<VrUi::Surface()>& surface,
+    std::optional<XMFLOAT2> pointAtPanel(const std::optional<VrUi::PanelRay>& ray, const VrUi::PanelLayout& layout,
+                                       bool insidePanel = true) const {
+        if (!ray) return std::nullopt;
+        auto position = XMLoadFloat3(&ray->origin);
+        const bool full = placedSurface == VrUi::Surface::Full;
+        if (full) position = XMVectorSubtract(position, XMLoadFloat3(&layout.position));
+        return VrUi::aim(position, XMLoadFloat3(&ray->direction), insidePanel, placedSurface, full ? layout.scale : 1.f);
+    }
+
+    std::optional<XMFLOAT2> readCommands(XrTime time, ViewSettings& view, const VrUi::PanelLayout& layout,
+               const std::function<VrUi::Surface()>& surface,
                const std::function<void(VrCommand)>& invoke,
                const std::function<void(const VrUi::Pointer&)>& point) {
         XrActiveActionSet active{actions, XR_NULL_PATH};
@@ -270,7 +298,7 @@ struct Vr::State {
             confirmPress.requireRelease();
             fileGesture = {};
             capturedPointer = -1;
-            capturedTrigger = -1;
+            capturedButton = -1;
             point({std::nullopt, false, VrUi::Trigger::Cancelled});
             return std::nullopt;
         }
@@ -294,12 +322,13 @@ struct Vr::State {
         XrVector2f axis{};
         int fileDirection = 0;
         bool horizontalHeld = false;
-        std::array<bool, 2> gripPressed{};
+        std::array<bool, 2> gripPressed{}, selectDown{};
         bool selectHeld = false, selectPressed = false, backPressed = false;
         for (unsigned i = 0; i < hands.size(); ++i) {
             backPressed |= pressed(back, hands[i]);
             const auto selection = button(select, hands[i]);
-            selectHeld |= selection.currentState != 0;
+            selectDown[i] = selection.currentState != 0;
+            selectHeld |= selectDown[i];
             selectPressed |= selection.changedSinceLastSync && selection.currentState;
             if (pressed(center, hands[i])) invoke(VrCommand::Recenter);
             XrActionStateGetInfo joyInfo{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, stick, hands[i]};
@@ -343,34 +372,54 @@ struct Vr::State {
             repeatAt = now + std::chrono::milliseconds(delay);
         }
         stickStep = gesture;
-        if (changedMenu || changeFile) capturedPointer = capturedTrigger = -1;
+        if (changedMenu || changeFile) capturedPointer = capturedButton = -1;
         std::optional<XMFLOAT2> cursor;
         const auto panelSurface = surface();
         if (panelSurface != VrUi::Surface::None) {
-            if (!placePanel(time, panelSurface)) return std::nullopt;
+            if (!placePanel(time, panelSurface, layout)) return std::nullopt;
             if (capturedPointer >= 0) {
-                const auto pointer = pointAtPanel(static_cast<unsigned>(capturedPointer), time, false);
-                const bool held = triggerHeld[capturedTrigger];
-                point({pointer, false, held ? VrUi::Trigger::Held : VrUi::Trigger::Released});
-                if (!held) capturedPointer = capturedTrigger = -1;
-                if (pointer && pointer->x >= 0 && pointer->x < 1 && pointer->y >= 0 && pointer->y < 1) cursor = pointer;
+                const auto ray = panelRay(static_cast<unsigned>(capturedPointer), time);
+                const bool held = captureWithTrigger ? triggerHeld[capturedButton] : selectDown[capturedButton];
+                const auto pointer = pointAtPanel(ray, layout, false);
+                point({pointer, false, held ? VrUi::Trigger::Held : VrUi::Trigger::Released, ray});
+                if (!held) capturedPointer = capturedButton = -1;
+                cursor = pointAtPanel(ray, layout);
             } else {
-                cursor = pointAtPanel(pointingHand, time);
+                auto ray = panelRay(pointingHand, time);
+                cursor = pointAtPanel(ray, layout);
                 if (!cursor) {
                     const unsigned other = 1 - pointingHand;
-                    cursor = pointAtPanel(other, time);
-                    if (cursor) pointingHand = other;
+                    const auto otherRay = panelRay(other, time);
+                    cursor = pointAtPanel(otherRay, layout);
+                    if (cursor) { pointingHand = other; ray = otherRay; }
                 }
                 const bool confirm = activate && !changedMenu;
-                const bool triggerPress = confirm && anyTriggerHeld;
-                if (triggerPress && cursor) {
-                    capturedPointer = static_cast<int>(pointingHand);
-                    capturedTrigger = triggerHeld[pointingHand] ? capturedPointer : 1 - capturedPointer;
+                if (confirm && panelSurface == VrUi::Surface::Full) {
+                    const unsigned other = 1 - pointingHand;
+                    if (!(triggerHeld[pointingHand] || selectDown[pointingHand]) && (triggerHeld[other] || selectDown[other])) {
+                        const auto otherRay = panelRay(other, time);
+                        const auto otherPoint = pointAtPanel(otherRay, layout);
+                        if (VrUi::panelControlAt(otherPoint) != VrUi::PanelControl::None) {
+                            cursor = otherPoint;
+                            ray = otherRay;
+                            pointingHand = other;
+                        }
+                    }
                 }
-                point({cursor, confirm, triggerPress ? VrUi::Trigger::Pressed : VrUi::Trigger::Idle});
+                const bool triggerPress = confirm && anyTriggerHeld;
+                const auto control = panelSurface == VrUi::Surface::Full ? VrUi::panelControlAt(cursor) : VrUi::PanelControl::None;
+                const bool buttonDrag = confirm && !triggerPress &&
+                    (control == VrUi::PanelControl::Move || control == VrUi::PanelControl::Resize);
+                if ((triggerPress || buttonDrag) && cursor) {
+                    capturedPointer = static_cast<int>(pointingHand);
+                    captureWithTrigger = triggerPress;
+                    const bool pressedInPointingHand = triggerPress ? triggerHeld[pointingHand] : selectDown[pointingHand];
+                    capturedButton = pressedInPointingHand ? capturedPointer : 1 - capturedPointer;
+                }
+                point({cursor, confirm, triggerPress || buttonDrag ? VrUi::Trigger::Pressed : VrUi::Trigger::Idle, ray});
             }
         } else {
-            capturedPointer = capturedTrigger = -1;
+            capturedPointer = capturedButton = -1;
             if (selectPressed && !changedMenu && !changeFile) invoke(VrCommand::Select);
             placedSurface = VrUi::Surface::None;
         }
@@ -422,7 +471,17 @@ Vr::~Vr() = default;
 const LUID& Vr::adapter() const { return state_->requirements.adapterLuid; }
 bool Vr::active() const { return state_->session != XR_NULL_HANDLE; }
 void Vr::close() { state_->close(); }
-void Vr::recenter() { state_->pendingCenter = true; state_->placedSurface = VrUi::Surface::None; state_->grabbing = -1; }
+void Vr::recenter() {
+    state_->pendingCenter = true;
+    state_->placedSurface = VrUi::Surface::None;
+    state_->grabbing = -1;
+    recenterPanel();
+}
+
+void Vr::recenterPanel() {
+    state_->fullPanelAnchor.reset();
+    if (state_->placedSurface == VrUi::Surface::Full) state_->placedSurface = VrUi::Surface::None;
+}
 
 std::string Vr::runtime() const {
     XrInstanceProperties properties{XR_TYPE_INSTANCE_PROPERTIES};
@@ -478,6 +537,7 @@ void Vr::start(Renderer& renderer) {
 }
 
 bool Vr::frame(Renderer& renderer, const Media& media, ViewSettings& view,
+               const VrUi::PanelLayout& panelLayout,
                const std::function<void(VrCommand)>& input, const std::function<VrUi::Surface()>& surface,
                const std::function<void(const VrUi::Pointer&)>& point,
                const std::function<ID3D11ShaderResourceView*()>& menu) {
@@ -516,9 +576,11 @@ bool Vr::frame(Renderer& renderer, const Media& media, ViewSettings& view,
                     XMStoreFloat4(&s.orientation, XMQuaternionRotationRollPitchYaw(0, heading, 0));
                     s.pendingCenter = false;
                 }
-                auto pointer = s.readCommands(frame.predictedDisplayTime, view, surface, input, point);
+                auto pointer = s.readCommands(frame.predictedDisplayTime, view, panelLayout, surface, input, point);
                 const auto current = surface();
-                const bool panelPlaced = current != VrUi::Surface::None && s.placePanel(frame.predictedDisplayTime, current);
+                const bool panelPlaced = current != VrUi::Surface::None &&
+                    s.placePanel(frame.predictedDisplayTime, current, panelLayout);
+                const float scale = current == VrUi::Surface::Full ? panelLayout.scale : 1.f;
                 const bool srgb = s.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || s.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
                 for (unsigned i = 0; i < count; ++i) {
                     const auto& eye = eyes[i];
@@ -526,9 +588,11 @@ bool Vr::frame(Renderer& renderer, const Media& media, ViewSettings& view,
                     Camera camera{rotation(eye.pose.orientation), std::tan(eye.fov.angleLeft),
                         std::tan(eye.fov.angleRight), std::tan(eye.fov.angleDown), std::tan(eye.fov.angleUp)};
                     if (panelPlaced && (state.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
-                        camera.gridEye = {eye.pose.position.x - s.panel.position.x,
-                            std::max(.15f, eye.pose.position.y - s.panel.position.y + 1.05f),
-                            eye.pose.position.z - s.panel.position.z};
+                        const auto reference = current == VrUi::Surface::Full ?
+                            panelPosition(*s.fullPanelAnchor, VrUi::PanelLayout{}.position) : s.panel.position;
+                        camera.gridEye = {eye.pose.position.x - reference.x,
+                            std::max(.15f, eye.pose.position.y - reference.y + 1.05f),
+                            eye.pose.position.z - reference.z};
                     }
                     s.render(swap, [&](auto* target) {
                         renderer.draw(target, swap.width, swap.height, camera, media, view, s.orientation, i, srgb);
@@ -550,7 +614,7 @@ bool Vr::frame(Renderer& renderer, const Media& media, ViewSettings& view,
                     overlay.subImage = s.subImage(s.menuSurface);
                     overlay.subImage.imageRect.extent.height = height;
                     overlay.pose = s.panel;
-                    overlay.size = {VrUi::surfaceWidth(current), VrUi::surfaceHeight(current)};
+                    overlay.size = {VrUi::surfaceWidth(current) * scale, VrUi::surfaceHeight(current) * scale};
                     layers[end.layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&overlay);
                 }
                 if (current == VrUi::Surface::None) s.placedSurface = VrUi::Surface::None;

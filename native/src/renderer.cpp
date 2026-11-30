@@ -222,30 +222,36 @@ Renderer::Renderer(const LUID* luid) {
 
 void Renderer::draw(ID3D11RenderTargetView* target, unsigned width, unsigned height, const Camera& camera,
                     const Media& media, const ViewSettings& view, XMFLOAT4 orientation, int eye, bool srgb) {
+    drawVideo(target, width, height, camera, media.image(), media.aspect(), view, orientation, eye, srgb);
+}
+
+void Renderer::drawVideo(ID3D11RenderTargetView* target, unsigned width, unsigned height, const Camera& camera,
+                         ID3D11ShaderResourceView* source, float packedAspect, const ViewSettings& view,
+                         XMFLOAT4 orientation, int eye, bool srgb) {
     Constants c;
     c.frustum = {camera.left, camera.right, camera.bottom, camera.top};
     c.head = camera.rotation;
     XMStoreFloat4(&c.inversePanorama, XMQuaternionConjugate(XMLoadFloat4(&orientation)));
     int index = view.swapEyes ? 1 - eye : eye;
-    float aspect = media.aspect();
+    float aspect = packedAspect;
     if (view.stereo == Stereo::SideBySide) { c.region = {.5f, 1.f, index * .5f, 0}; aspect *= .5f; }
     if (view.stereo == Stereo::TopBottom) { c.region = {1.f, .5f, 0, index * .5f}; aspect *= 2.f; }
     c.settings = {static_cast<float>(view.projection), view.zoom, aspect, 0};
     const float separation = view.stereo == Stereo::Mono ? 0.f : view.convergence * (eye == 0 ? -1.f : 1.f);
-    c.flags = {media.ready() ? 1.f : 0.f, srgb ? 1.f : 0.f, separation, 0};
-    if (!media.ready()) c.region = {camera.gridEye.x, camera.gridEye.y, camera.gridEye.z, 0};
+    c.flags = {source ? 1.f : 0.f, srgb ? 1.f : 0.f, separation, 0};
+    if (!source) c.region = {camera.gridEye.x, camera.gridEye.y, camera.gridEye.z, 0};
     c.cameraField = {XMConvertToRadians(fieldOfView(view)), XMConvertToRadians(view.verticalFov),
         XMConvertToRadians(view.centerYaw), XMConvertToRadians(view.centerPitch)};
-    if (view.projection == Projection::Calibrated && view.mesh && media.ready()) {
+    if (view.projection == Projection::Calibrated && view.mesh && source) {
         if (view.mesh->fullFrameUv) {
             c.region = {1, 1, 0, 0};
             c.flags.z *= .5f;
         }
         const unsigned meshEye = view.stereo == Stereo::Mono ? 0u : static_cast<unsigned>(index);
-        drawMesh(target, width, height, media.image(), c, view.mesh, meshEye, srgb);
+        drawMesh(target, width, height, source, c, view.mesh, meshEye, srgb);
         return;
     }
-    render(target, width, height, media.image(), c);
+    render(target, width, height, source, c);
 }
 
 void Renderer::drawMesh(ID3D11RenderTargetView* target, unsigned width, unsigned height, ID3D11ShaderResourceView* source,

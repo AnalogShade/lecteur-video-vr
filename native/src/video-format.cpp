@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <string_view>
 
 namespace {
@@ -195,7 +196,8 @@ float fieldOfView(const ViewSettings& view) {
     return view.horizontalFov ? view.horizontalFov : view.projection == Projection::Equirect360 ? 360.f : 180.f;
 }
 
-VideoFormat detectFormat(const fs::path& path) {
+namespace {
+VideoFormat readFormat(const fs::path& path, bool thumbnail) {
     auto name = path.stem().wstring();
     for (auto& c : name) {
         if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
@@ -223,10 +225,41 @@ VideoFormat detectFormat(const fs::path& path) {
     else if (has(L"tb") || has(L"ou") || has(L"top bottom") || has(L"bottom top")) view.stereo = Stereo::TopBottom;
     format.layoutKnown = view.stereo != Stereo::Mono || has(L"mono") || has(L"2d");
     view.swapEyes = has(L"rl") || has(L"right left") || has(L"bottom top");
+
+    if (thumbnail) {
+        const auto any = [&](std::initializer_list<std::wstring_view> words) {
+            for (const auto word : words) if (has(word)) return true;
+            return false;
+        };
+        const bool halfSide = any({L"h sbs", L"half sbs", L"halfsbs", L"3dhsbs"});
+        const bool halfStack = any({L"htb", L"hou", L"half ou", L"half top bottom", L"3dhou"});
+        if (!format.layoutKnown && any({L"side by side", L"sidebyside", L"180sbs", L"180lr", L"180rl",
+                                        L"360sbs", L"360lr", L"360rl", L"3dsbs", L"3dhsbs", L"3dfsbs", L"h sbs", L"half sbs", L"halfsbs"})) {
+            view.stereo = Stereo::SideBySide;
+            view.swapEyes = any({L"180rl", L"360rl"});
+        }
+        if (!format.layoutKnown && (halfStack || any({L"over under", L"overunder", L"topbottom", L"180tb", L"180ou",
+                                                       L"360tb", L"360ou", L"3dou", L"ftb", L"fou"}))) view.stereo = Stereo::TopBottom;
+        format.layoutKnown |= view.stereo != Stereo::Mono;
+        if ((view.stereo == Stereo::SideBySide && (halfSide || has(L"hsbs"))) ||
+            (view.stereo == Stereo::TopBottom && halfStack)) format.stereoResolution = StereoResolution::Half;
+        if ((view.stereo == Stereo::SideBySide && any({L"fsbs", L"3dfsbs", L"full sbs"})) ||
+            (view.stereo == Stereo::TopBottom && any({L"ftb", L"fou", L"full ou"}))) format.stereoResolution = StereoResolution::Full;
+        if (view.projection == Projection::Flat) {
+            if (any({L"180sbs", L"180lr", L"180rl", L"180tb", L"180ou", L"180x180"})) view.projection = Projection::Equirect180;
+            if (any({L"360sbs", L"360lr", L"360rl", L"360tb", L"360ou", L"360x180"})) view.projection = Projection::Equirect360;
+            if (any({L"flat", L"rectilinear"})) {
+                view.projection = Projection::Flat;
+                format.projectionKnown = true;
+            }
+        }
+    }
     switch (tags.stereo) {
-    case 0: view.stereo = Stereo::Mono; view.swapEyes = false; format.layoutKnown = true; break;
-    case 1: case 11: view.stereo = Stereo::SideBySide; view.swapEyes = tags.stereo == 11; format.layoutKnown = true; break;
-    case 2: case 3: view.stereo = Stereo::TopBottom; view.swapEyes = tags.stereo == 2; format.layoutKnown = true; break;
+    case 0: view.stereo = Stereo::Mono; view.swapEyes = false; format.layoutKnown = format.layoutTagged = true; break;
+    case 1: case 11: view.stereo = Stereo::SideBySide; view.swapEyes = tags.stereo == 11;
+        format.layoutKnown = format.layoutTagged = true; break;
+    case 2: case 3: view.stereo = Stereo::TopBottom; view.swapEyes = tags.stereo == 2;
+        format.layoutKnown = format.layoutTagged = true; break;
     }
     if (tags.projection == 1) {
         const auto& bounds = tags.crop;
@@ -255,7 +288,7 @@ VideoFormat detectFormat(const fs::path& path) {
             format.projectionKnown = true;
             if (view.mesh->count == 2 && (custom || view.stereo == Stereo::Mono)) {
                 view.stereo = Stereo::Calibrated;
-                format.layoutKnown = true;
+                format.layoutKnown = format.layoutTagged = true;
             }
         } else if (view.projection == Projection::Flat) {
             view.projection = Projection::Fisheye180;
@@ -263,3 +296,7 @@ VideoFormat detectFormat(const fs::path& path) {
     }
     return format;
 }
+}
+
+VideoFormat detectFormat(const fs::path& path) { return readFormat(path, false); }
+VideoFormat detectThumbnailFormat(const fs::path& path) { return readFormat(path, true); }

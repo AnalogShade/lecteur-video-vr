@@ -27,9 +27,11 @@ Le lecteur essaie de démarrer la session VR pendant 30 secondes. En cas d’éc
 
 La bibliothèque affiche les disques montés par Windows. Dans un dossier, **Ajouter ce dossier aux favoris** épingle son emplacement à gauche. Le même bouton permet de le retirer. Les favoris sont conservés après la fermeture du lecteur.
 
-Passe de **Liste** à **Grille** pour afficher des aperçus. Les cartes apparaissent tout de suite et les miniatures sont générées en arrière-plan, une vidéo visible à la fois. Fais défiler la grille à la molette ou avec la barre de défilement sous Windows, et au joystick dans le casque.
+Passe de **Liste** à **Grille** pour afficher des aperçus. Quand le lecteur reconnaît la stéréo et la projection, il affiche une vue en perspective d’un seul œil. Pointe une carte pour voir quelques moments de la vidéo. Les images sont générées en arrière-plan, une vidéo visible à la fois, puis conservées dans un cache local. Fais défiler la grille à la molette ou avec la barre de défilement sous Windows, et au joystick dans le casque.
 
 Le lecteur mémorise la position des vidéos sur ce PC. Une vidéo terminée repart du début. Le bouton **Quitter**, marqué d’une porte ouverte, se trouve en bas à droite de la fenêtre Windows, de la bibliothèque VR et des menus de lecture.
+
+Dans le menu VR, vise **Déplacer**, puis maintiens la gâchette ou **A** pendant que tu bouges la manette. Avance-la ou ramène-la vers toi pour changer la distance. Utilise la poignée diagonale en haut à droite de la même façon pour changer la taille. Le lecteur enregistre la position et la taille au relâchement. **Réinitialiser** dans le casque et **Réinit. menu VR** dans la fenêtre Windows rétablissent le placement d’origine.
 
 ### Manettes Touch
 

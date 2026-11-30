@@ -16,6 +16,9 @@ public:
     ID3D11DeviceContext* context() const { return context_.Get(); }
     void draw(ID3D11RenderTargetView* target, unsigned width, unsigned height, const Camera& camera,
               const Media& media, const ViewSettings& settings, XMFLOAT4 orientation, int eye, bool srgb);
+    void drawVideo(ID3D11RenderTargetView* target, unsigned width, unsigned height, const Camera& camera,
+                   ID3D11ShaderResourceView* source, float packedAspect, const ViewSettings& settings,
+                   XMFLOAT4 orientation, int eye, bool srgb);
     void blit(ID3D11RenderTargetView* target, unsigned width, unsigned height, ID3D11ShaderResourceView* source,
               bool srgb, const XMFLOAT2* cursor = nullptr);
     std::vector<uint8_t> luma(const Media& media, unsigned width, unsigned height);
