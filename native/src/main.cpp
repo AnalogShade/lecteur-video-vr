@@ -32,11 +32,11 @@ constexpr wchar_t appName[] = L"Lecteur vidéo VR";
 constexpr DWORD dwmDarkMode = 20, dwmBorderColor = 34, dwmCaptionColor = 35, dwmTextColor = 36;
 constexpr int projectionCount = 5;
 constexpr int stereoCount = 3;
-constexpr int shortcutsInLibrary = 6;
+constexpr int folderShortcuts = 6;
 
 enum class VrPage { Hidden, Library, Playback, Settings, Timeline, Format, Projection, Stereo };
 enum class VrAction {
-    Drives, Parent, Library, Playback, Settings, Source, Entry, Favorite, Auto, Format, Projection, Stereo, SwapEyes,
+    Drives, Parent, Library, Playback, Settings, Source, Entry, Favorite, VideoFavorite, Auto, Format, Projection, Stereo, SwapEyes,
     FormatBack, ProjectionChoice, StereoChoice, Preset,
     Narrow, Widen, DepthDown, DepthUp, Play, Timeline, Rewind, Advance, PreviousFile, NextFile, Center,
     Mute, Quieter, Louder, Resume, Quit,
@@ -106,6 +106,7 @@ public:
     ~TestBookmarksFile() {
         std::error_code error;
         fs::remove(path, error);
+        fs::remove(path.wstring() + L".videos", error);
         fs::remove(path.wstring() + L".panel", error);
         const fs::path state(path.wstring() + L".positions");
         fs::directory_iterator first(state, error), end;
@@ -130,7 +131,9 @@ VrUi::PanelLayout loadPanelLayout(const fs::path& file) {
     VrUi::PanelLayout layout;
     int version = 0;
     auto& p = layout.position;
-    if (!(input >> version >> p.x >> p.y >> p.z >> layout.scale) || version != 1) return {};
+    if (!(input >> version >> p.x >> p.y >> p.z >> layout.scale) || (version != 1 && version != 2)) return {};
+    auto& q = layout.orientation;
+    if (version == 2 && !(input >> q.x >> q.y >> q.z >> q.w)) return {};
     return VrUi::boundedPanelLayout(layout);
 }
 
@@ -144,8 +147,10 @@ bool storePanelLayout(const fs::path& file, const VrUi::PanelLayout& layout) {
     if (!output) return false;
     output.imbue(std::locale::classic());
     const auto& p = layout.position;
+    const auto& q = layout.orientation;
     output << std::setprecision(std::numeric_limits<float>::max_digits10)
-        << "1 " << p.x << ' ' << p.y << ' ' << p.z << ' ' << layout.scale << '\n';
+        << "2 " << p.x << ' ' << p.y << ' ' << p.z << ' ' << layout.scale
+        << ' ' << q.x << ' ' << q.y << ' ' << q.z << ' ' << q.w << '\n';
     output.close();
     if (output && MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
     fs::remove(temporary, error);
@@ -162,6 +167,10 @@ std::wstring timeLabel(double seconds) {
 
 std::wstring pathName(const fs::path& path) {
     return path.empty() ? L"Disques et dossiers favoris" : path.wstring();
+}
+
+const wchar_t* videoFavoriteLabel(bool saved) {
+    return saved ? L"★  Retirer des favoris" : L"☆  Ajouter aux favoris";
 }
 
 void writeDiagnostic(const std::wstring& message) {
@@ -184,10 +193,12 @@ public:
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = VrUi::width;
         desc.Height = VrUi::height;
-        desc.MipLevels = desc.ArraySize = 1;
+        desc.MipLevels = 5;
+        desc.ArraySize = 1;
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc.Count = 1;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         checked(device->CreateTexture2D(&desc, nullptr, &texture_), "Texture de la bibliothèque");
         checked(device->CreateShaderResourceView(texture_.Get(), nullptr, &resource_), "Vue de la bibliothèque");
         device->GetImmediateContext(&context_);
@@ -195,11 +206,14 @@ public:
 
     ID3D11ShaderResourceView* get() const { return resource_.Get(); }
 
-    struct AudioControls {
+    struct TimelineControls {
         int volume;
         bool muted;
         bool dragging;
         bool muteFocused;
+        std::optional<bool> videoSaved;
+        bool favoriteFocused;
+        const std::wstring& notice;
     };
 
     struct LibraryGrid {
@@ -214,9 +228,9 @@ public:
 
     void update(const std::wstring& title, const std::wstring& subtitle, const VrColumn& files,
                 const VrColumn* sources, double progress, bool dragging, bool playback,
-                std::optional<AudioControls> audio, std::optional<LibraryGrid> libraryGrid, bool quitFocused,
-                VrUi::PanelControl panelControl, bool draggingPanel) {
-        const bool compact = audio.has_value();
+                std::optional<TimelineControls> timeline, std::optional<LibraryGrid> libraryGrid, bool quitFocused,
+                VrUi::PanelControl panelControl, bool draggingPanel, bool mouse) {
+        const bool compact = timeline.has_value();
         HDC dc = CreateCompatibleDC(nullptr);
         if (!dc) throw std::runtime_error("Création du menu VR impossible.");
         BITMAPINFO info{};
@@ -279,24 +293,34 @@ public:
                 }
             }
         };
-        if (audio) {
+        if (timeline) {
             const int left = VrUi::timelineTrackStart, right = VrUi::width - left;
+            const auto favorite = VrUi::videoFavoriteRect();
             SelectObject(dc, titleFont);
-            line(title, 16, textColor, left);
-            RECT time{left, 16, right, 54};
+            line(title, 16, textColor, left, favorite.left - 12);
+            RECT time{favorite.right + 12, 16, right, 54};
             SetTextColor(dc, accent);
             DrawTextW(dc, subtitle.c_str(), -1, &time, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            SelectObject(dc, captionFont);
+            if (timeline->videoSaved.has_value()) {
+                auto label = favorite;
+                tile(dc, favorite, timeline->favoriteFocused, *timeline->videoSaved);
+                SetTextColor(dc, *timeline->videoSaved || timeline->favoriteFocused ? accent : textColor);
+                DrawTextW(dc, videoFavoriteLabel(*timeline->videoSaved), -1, &label,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+            if (!timeline->notice.empty()) line(timeline->notice, 91, accent, left, right);
             SelectObject(dc, bodyFont);
             drawTrack(left, right, VrUi::timelineTrackY, progress, dragging, accent);
-            rule(dc, left, right, 119);
-            line(L"Volume " + std::to_wstring(audio->volume) + L" %", VrUi::volumeTrackY - 19,
+            rule(dc, left, right, 126);
+            line(L"Volume " + std::to_wstring(timeline->volume) + L" %", VrUi::volumeTrackY - 19,
                 textColor, left, VrUi::volumeTrackStart - 16);
             drawTrack(VrUi::volumeTrackStart, VrUi::volumeTrackEnd, VrUi::volumeTrackY,
-                audio->volume / 100., audio->dragging, violet);
+                timeline->volume / 100., timeline->dragging, violet);
             SelectObject(dc, captionFont);
             tile(dc, {VrUi::muteLeft, VrUi::muteTop, VrUi::muteRight, VrUi::muteBottom},
-                audio->muteFocused, audio->muted);
-            line(audio->muted ? L"Rétablir le son" : L"Sourdine", VrUi::volumeTrackY - 19,
+                timeline->muteFocused, timeline->muted);
+            line(timeline->muted ? L"Rétablir le son" : L"Sourdine", VrUi::volumeTrackY - 19,
                 textColor, VrUi::muteLeft + 12, VrUi::muteRight - 8);
             drawQuit(VrUi::Surface::Timeline);
         } else {
@@ -359,7 +383,7 @@ public:
                         libraryGrid->first + VrUi::gridColumns * VrUi::gridRows);
                     for (int i = libraryGrid->first; i < end; ++i) {
                         drawLibraryCard(dc, VrUi::cardRect(i - libraryGrid->first), libraryGrid->entries[i],
-                            i + shortcutsInLibrary == files.highlighted,
+                            i + static_cast<int>(files.rows.size()) == files.highlighted,
                             libraryGrid->thumbnails.get(i, i == libraryGrid->hoverIndex ? libraryGrid->hoverFrame : 0), 28);
                     }
                     if (end > libraryGrid->first) {
@@ -378,16 +402,20 @@ public:
             const bool showQuit = sources || playback;
             const int hintRight = showQuit ? VrUi::quitButtonRect(VrUi::Surface::Full).left - 12
                 : VrUi::width - VrUi::margin;
-            line(dragging ? L"Relâche la gâchette pour reprendre à cet endroit"
-                : panelControl == VrUi::PanelControl::Move ? L"Maintiens la gâchette ou A et déplace la manette"
+            line(dragging ? L"Relâche pour reprendre à cet endroit"
+                : mouse && panelControl == VrUi::PanelControl::Move ? L"Glisse pour déplacer · Ctrl : distance et roulis · Maj : pivoter"
+                : mouse && panelControl == VrUi::PanelControl::Resize ? L"Clique et tire le coin pour redimensionner"
+                : panelControl == VrUi::PanelControl::Move ? L"Gâchette ou A : bouge et tourne · Joystick ↑↓ : distance"
                 : panelControl == VrUi::PanelControl::Resize ? L"Maintiens la gâchette ou A et tire le coin"
-                : panelControl == VrUi::PanelControl::Reset ? L"Rétablir la position et la taille du menu"
+                : panelControl == VrUi::PanelControl::Reset ? L"Rétablir la position, l’orientation et la taille"
+                : mouse ? L"Clic gauche pour choisir · Échap pour revenir · F8 pour Windows"
                 : playback ? L"Gâchette maintenue : déplacer le curseur   ·   B : retour"
                 : L"Pointe et confirme avec la gâchette ou A     B : retour", 547, accent, 32, hintRight);
             if (showQuit) drawQuit(VrUi::Surface::Full);
         }
         GdiFlush();
         context_->UpdateSubresource(texture_.Get(), 0, nullptr, pixels, VrUi::width * 4, 0);
+        context_->GenerateMips(resource_.Get());
         SelectObject(dc, oldFont);
         SelectObject(dc, oldBitmap);
         DeleteObject(bodyFont);
@@ -406,7 +434,9 @@ private:
 class Player {
 public:
     explicit Player(bool silent = false, fs::path bookmarksFile = Library::settingsFile())
-        : library_(bookmarksFile), thumbnails_(silent ? fs::path{} : bookmarksFile.parent_path() / L"apercus"),
+        : library_(bookmarksFile, silent ? fs::path(bookmarksFile.wstring() + L".videos") :
+              bookmarksFile.parent_path() / L"videos-sauvegardees.txt"),
+          thumbnails_(silent ? fs::path{} : bookmarksFile.parent_path() / L"apercus"),
           panelSettingsFile_(silent ? fs::path(bookmarksFile.wstring() + L".panel") :
               bookmarksFile.parent_path() / L"panneau-vr.txt"), panelLayout_(loadPanelLayout(panelSettingsFile_)) {
         try { vr_ = std::make_unique<Vr>(); }
@@ -522,7 +552,7 @@ public:
             if (press.update(true, true) || press.update(false, true) || press.update(false, false))
                 throw std::runtime_error("Deux boutons ont provoqué une confirmation supplémentaire.");
             open(initial.parent_path());
-            const int favorite = shortcutsInLibrary - 1;
+            const int favorite = folderShortcuts - 1;
             selected_ = favorite;
             vrMenu();
             const auto favoritePointer = [&] {
@@ -539,7 +569,7 @@ public:
             const auto& entries = library_.entries();
             const auto found = std::find_if(entries.begin(), entries.end(), [&](const auto& entry) { return entry.path == initial; });
             if (found == entries.end()) throw std::runtime_error("Le média de test est absent de la bibliothèque.");
-            const int index = shortcutsInLibrary + static_cast<int>(found - entries.begin());
+            const int index = folderShortcuts + static_cast<int>(found - entries.begin());
             selected_ = index;
             if (!vrMenu()) throw std::runtime_error("La texture du menu VR est absente.");
             const auto pointAt = [](RECT area, VrUi::Surface surface = VrUi::Surface::Full) {
@@ -587,18 +617,77 @@ public:
             if (panelDrag_ || !closeTo(panelLayout_.position.x, resized.position.x))
                 throw std::runtime_error("La perte du suivi n’a pas annulé le déplacement.");
 
+            moveRay = panelRayAt(VrUi::PanelControl::Move);
+            vrPoint({move, true, VrUi::Trigger::Pressed, moveRay});
+            const auto wrist = XMQuaternionRotationRollPitchYaw(.12f, -.18f, .32f);
+            XMStoreFloat4(&moveRay.orientation, wrist);
+            XMStoreFloat3(&moveRay.direction, XMVector3Rotate(XMVectorSet(0, 0, -1, 0), wrist));
+            vrPoint({move, false, VrUi::Trigger::Held, moveRay, .2f});
+            vrPoint({move, false, VrUi::Trigger::Released, moveRay});
+            const auto tilted = loadPanelLayout(panelSettingsFile_);
+            const auto local = moveRay.localTo(tilted);
+            const auto hit = VrUi::aim(XMLoadFloat3(&local.origin), XMLoadFloat3(&local.direction),
+                true, VrUi::Surface::Full, tilted.scale);
+            if (!hit || !closeTo(hit->x, move.x) || !closeTo(hit->y, move.y) ||
+                !closeTo(local.planeDistance().value_or(0), .2f - resized.position.z) ||
+                !closeTo(XMVectorGetX(XMQuaternionDot(wrist, XMLoadFloat4(&tilted.orientation))), 1.f))
+                throw std::runtime_error("Rotation, distance ou point de prise du panneau incorrect.");
+
+            // Resize in the tilted panel's axes and verify that the opposite corner stays fixed.
+            const auto diagonal = XMVector3Rotate(XMVectorSet(VrUi::panelWidth, VrUi::panelHeight, 0, 0), wrist);
+            auto cornerRay = moveRay;
+            XMStoreFloat3(&cornerRay.origin, XMVectorSubtract(XMVectorMultiplyAdd(diagonal,
+                XMVectorReplicate(tilted.scale * .5f), XMLoadFloat3(&tilted.position)), XMLoadFloat3(&cornerRay.direction)));
+            auto cornerDrag = VrUi::PanelDrag::begin(VrUi::PanelControl::Resize, tilted, cornerRay);
+            XMStoreFloat3(&cornerRay.origin, XMVectorMultiplyAdd(diagonal, XMVectorReplicate(.2f),
+                XMLoadFloat3(&cornerRay.origin)));
+            const auto larger = cornerDrag ? cornerDrag->update(cornerRay) : std::nullopt;
+            if (!larger || !closeTo(larger->scale, tilted.scale + .2f) ||
+                !XMVector3NearEqual(XMLoadFloat3(&larger->position), XMVectorMultiplyAdd(diagonal,
+                    XMVectorReplicate(.1f), XMLoadFloat3(&tilted.position)), XMVectorReplicate(.001f)))
+                throw std::runtime_error("Le coin du panneau incliné a glissé pendant le redimensionnement.");
+
             vrPoint({pointAt(VrUi::panelControlRect(VrUi::PanelControl::Reset)), true});
             const auto reset = loadPanelLayout(panelSettingsFile_);
-            if (!closeTo(reset.scale, 1.f) || !closeTo(reset.position.x, 0.f) || !closeTo(reset.position.z, -2.f))
+            if (!closeTo(reset.orientation.w, 1.f) || !closeTo(reset.scale, 1.f) || !closeTo(reset.position.x, 0.f) || !closeTo(reset.position.z, -2.f))
                 throw std::runtime_error("La réinitialisation du panneau VR n’a pas rétabli les préférences.");
             panelLayout_ = resized;
             SendMessageW(item(ResetVrPanel), BM_CLICK, 0, 0);
             if (!closeTo(panelLayout_.scale, 1.f) || !closeTo(panelLayout_.position.x, 0.f))
                 throw std::runtime_error("La commande Windows n’a pas réinitialisé le menu VR.");
+            mouse_.uv = move;
+            mouseButton(true);
+            mouseMove(100, -50, 0);
+            mouseMove(50, 100, MK_CONTROL);
+            mouseMove(30, 40, MK_SHIFT);
+            mouseButton(false);
+            const auto byMouse = loadPanelLayout(panelSettingsFile_);
+            if (!closeTo(byMouse.position.x, .2f) || !closeTo(byMouse.position.y, -.02f) ||
+                !closeTo(byMouse.position.z, -1.6f) || std::abs(byMouse.orientation.x) < .01f ||
+                std::abs(byMouse.orientation.y) < .01f || std::abs(byMouse.orientation.z) < .01f)
+                throw std::runtime_error("Déplacement ou rotation du menu à la souris incorrect.");
+            mouse_.uv = resize;
+            mouseButton(true);
+            mouseMove(200, -100, 0);
+            if (panelLayout_.scale <= 1.f) throw std::runtime_error("Redimensionnement à la souris impossible.");
+            cancelMouse();
+            if (!closeTo(panelLayout_.scale, 1.f)) throw std::runtime_error("Glissement non annulé.");
+            vrKey('R', true, false, false);
             vrPoint({pointAt(VrUi::viewButtonRect(true)), true});
             if (!gridView_ || !vrMenu() || !displayedGrid_)
                 throw std::runtime_error("Le bouton Grille n’a pas changé l’affichage.");
-            const int entry = index - shortcutsInLibrary;
+            if (vrEntryCount() > VrUi::gridRows * VrUi::gridColumns) {
+                mouse_.uv = {.7f, .5f};
+                const auto first = displayedFirstCard_;
+                const int direction = first ? 1 : -1;
+                mouseWheel(direction * WHEEL_DELTA);
+                if (displayedFirstCard_ != first - direction * VrUi::gridColumns || view_.zoom != 1.f)
+                    throw std::runtime_error("La molette n’a pas défilé d’une rangée.");
+                selected_ = index;
+                menuDirty_ = true;
+                vrMenu();
+            }
+            const int entry = index - folderShortcuts;
             vrPoint({pointAt(VrUi::cardRect(entry - displayedFirstCard_))});
             if (pointedRow_ != index) throw std::runtime_error("La carte VR ne pointe pas vers le bon fichier.");
             SendMessageW(grid_, WM_KEYDOWN, VK_HOME, 0);
@@ -629,7 +718,7 @@ public:
                 if (thumbnailFrame_) throw std::runtime_error("L’aperçu VR n’a pas cessé quand le pointeur a quitté la carte.");
             }
             if (entries.size() >= 24) {
-                selected_ = shortcutsInLibrary;
+                selected_ = folderShortcuts;
                 sourceFocus_ = false;
                 menuDirty_ = true;
                 vrMenu();
@@ -691,9 +780,21 @@ public:
             };
             if (!waitFor([&] { return target_ && media_->ready(); }, 12))
                 throw std::runtime_error("L’aperçu ou la lecture de la fenêtre masquée n’a pas démarré.");
+            mouseWheel(WHEEL_DELTA);
+            if (view_.zoom <= 1.f) throw std::runtime_error("La molette ne zoome pas.");
+            vrKey('Z', false, false, false);
+            vrKey(VK_DOWN, false, false, false);
+            if (volume_ != 95 || view_.zoom != 1.f) throw std::runtime_error("Volume ou zoom incorrect.");
+            vrKey(VK_UP, false, false, false);
             if (media_->duration() >= 20.) {
                 vrCommand(VrCommand::Select);
                 if (!waitFor([&] { return media_->paused(); }, 2)) throw std::runtime_error("La commande Pause a échoué.");
+                vrKey(VK_RIGHT, false, false, false);
+                if (!waitFor([&] { return std::abs(media_->time() - 5.) < .75; }, 2))
+                    throw std::runtime_error("La flèche droite n’a pas avancé de cinq secondes.");
+                vrKey(VK_LEFT, false, true, false);
+                if (!waitFor([&] { return media_->time() < 2.; }, 2))
+                    throw std::runtime_error("Maj et flèche gauche n’ont pas ramené au début.");
                 vrCommand(VrCommand::Advance);
                 if (!waitFor([&] { return media_->time() >= 9.5; }, 2)) throw std::runtime_error("La commande Avance a échoué.");
                 vrCommand(VrCommand::Rewind);
@@ -726,6 +827,12 @@ public:
                 if (!volumeStart || !volumeEnd || !muteButton)
                     throw std::runtime_error("Le pointeur de test ne touche pas les commandes audio.");
                 const int initialVolume = volume_;
+                mouse_.uv = *volumeStart;
+                mouseButton(true);
+                mouseMove((volumeEnd->x - volumeStart->x) * VrUi::width, 0, 0);
+                mouseButton(false);
+                if (volumeDrag_ || media_->volume() != VrUi::volumePosition(volumeEnd->x))
+                    throw std::runtime_error("La souris ne règle pas le volume.");
                 vrPoint({volumeStart, true, VrUi::Trigger::Pressed});
                 vrPoint({volumeEnd, false, VrUi::Trigger::Held});
                 const auto expectedVolume = VrUi::volumePosition(volumeEnd->x);
@@ -787,6 +894,11 @@ public:
             const auto current = std::find(videos.begin(), videos.end(), initial);
             if (current != videos.end() && current + 1 != videos.end()) {
                 setPage(VrPage::Hidden);
+                vrKey(VK_RIGHT, true, false, false);
+                vrKey(VK_RIGHT, true, false, true);
+                if (file_ != *(current + 1)) throw std::runtime_error("Ctrl et flèche droite ont sauté une vidéo.");
+                vrKey(VK_LEFT, true, false, false);
+                if (file_ != initial) throw std::runtime_error("Ctrl et flèche gauche ont ouvert le mauvais fichier.");
                 VrUi::FileGesture gesture;
                 if (gesture.update(1, true) != 1 || !gesture.consumesSeek() || gesture.update(1, true) ||
                     gesture.update(0, true) || !gesture.consumesSeek())
@@ -798,6 +910,77 @@ public:
                     throw std::runtime_error("La combinaison vers la gauche ne se réarme pas.");
                 vrCommand(VrCommand::PreviousFile);
                 if (file_ != initial) throw std::runtime_error("La combinaison vers la gauche a ouvert le mauvais fichier.");
+            }
+            if (current != videos.end()) {
+                if (file_ != videos.back()) load(videos.back());
+                setPage(VrPage::Playback);
+                activateVrRow({L"", VrAction::NextFile});
+                if (file_ != videos.front() || page_ != VrPage::Hidden)
+                    throw std::runtime_error("Suivant n’a pas bouclé vers la première vidéo du dossier.");
+                activateVrRow({L"", VrAction::PreviousFile});
+                if (file_ != videos.back()) throw std::runtime_error("Précédent n’a pas ouvert la dernière vidéo.");
+                if (file_ != initial) load(initial);
+            }
+            if (Library::isVideo(initial)) {
+                setLibraryView(false);
+                setPage(VrPage::Hidden);
+                vrCommand(VrCommand::Timeline);
+                vrMenu();
+                const auto star = pointAt(VrUi::videoFavoriteRect(), VrUi::Surface::Timeline);
+                vrPoint({star, true, VrUi::Trigger::Pressed});
+                vrPoint({star, false, VrUi::Trigger::Held});
+                vrPoint({star, false, VrUi::Trigger::Released});
+                if (!library_.isVideoSaved(initial) || page_ != VrPage::Timeline || timelineDrag_ || volumeDrag_)
+                    throw std::runtime_error("L’étoile de la barre flottante n’a pas sauvegardé la vidéo.");
+                vrCommand(VrCommand::Back);
+                vrCommand(VrCommand::Back);
+                sourceSelected_ = 0;
+                vrMenu();
+                vrPoint({rayTo(.16f, 0), true, VrUi::Trigger::Pressed});
+                if (!library_.viewingSavedVideos() || library_.entries().size() != 1 || !vrMenu())
+                    throw std::runtime_error("Sauvegardés n’affiche pas la vidéo dans la bibliothèque.");
+                vrPoint({rayTo(.66f, libraryShortcutCount() - displayedFiles_.first), true});
+                if (page_ != VrPage::Hidden || file_ != initial)
+                    throw std::runtime_error("La vue Liste n’a pas ouvert la vidéo sauvegardée.");
+                vrCommand(VrCommand::Back);
+                setLibraryView(true);
+                vrMenu();
+                vrPoint({pointAt(VrUi::cardRect(0)), true});
+                if (page_ != VrPage::Hidden || file_ != initial || !library_.viewingSavedVideos())
+                    throw std::runtime_error("La vue Grille n’a pas ouvert la vidéo sauvegardée.");
+                vrCommand(VrCommand::NextFile);
+                if (file_ != initial || !library_.viewingSavedVideos())
+                    throw std::runtime_error("Suivant a quitté la liste qui contient un seul favori.");
+                vrCommand(VrCommand::PreviousFile);
+                if (file_ != initial || !library_.viewingSavedVideos())
+                    throw std::runtime_error("Précédent a quitté la liste qui contient un seul favori.");
+                if (videos.size() > 1) {
+                    const auto& other = initial == videos.back() ? videos.front() : videos.back();
+                    library_.toggleSavedVideo(other);
+                    open(initial.parent_path());
+                    vrCommand(VrCommand::NextFile);
+                    if (file_ != other || !library_.viewingSavedVideos())
+                        throw std::runtime_error("Suivant n’a pas ouvert le prochain favori dans l’ordre de Sauvegardés.");
+                    vrCommand(VrCommand::PreviousFile);
+                    if (file_ != initial)
+                        throw std::runtime_error("Précédent n’a pas ouvert le favori précédent.");
+                    vrCommand(VrCommand::NextFile);
+                    vrCommand(VrCommand::NextFile);
+                    if (file_ != initial || !library_.viewingSavedVideos())
+                        throw std::runtime_error("Suivant n’a pas bouclé vers le premier favori.");
+                    vrCommand(VrCommand::PreviousFile);
+                    if (file_ != other || !library_.viewingSavedVideos())
+                        throw std::runtime_error("Précédent n’a pas ouvert le dernier favori.");
+                    vrCommand(VrCommand::NextFile);
+                    library_.toggleSavedVideo(other);
+                }
+                vrCommand(VrCommand::Timeline);
+                vrMenu();
+                vrPoint({star, true});
+                if (library_.hasSavedVideos() || library_.browsingFiles() || library_.sources().front().savedVideos
+                    || page_ != VrPage::Timeline)
+                    throw std::runtime_error("Le dernier retrait n’a pas masqué Sauvegardés.");
+                setLibraryView(false);
             }
             MSG close{};
             const auto checkQuit = [&](VrPage page, VrUi::Surface surface, VrUi::Trigger trigger) {
@@ -873,9 +1056,15 @@ private:
     ViewSettings view_;
     VideoFormat detected_;
     fs::path file_, resumeDirectory_;
+    bool playingSavedVideos_ = false;
     std::wstring vrError_, startupError_;
     float yaw_ = 0, pitch_ = 0, roll_ = 0;
-    POINT drag_{};
+    POINT drag_{}, mouseCenter_{}, savedCursor_{};
+    VrUi::MousePointer mouse_;
+    std::optional<VrUi::PanelLayout> mousePanel_;
+    bool mouseCaptured_ = false, desktopMouse_ = false;
+    int mouseWheel_ = 0;
+    std::chrono::steady_clock::time_point mouseUntil_{};
     bool seeking_ = false, menuDirty_ = true, autoStarting_ = false;
     bool automaticProjection_ = true, automaticStereo_ = true;
     VrPage page_ = VrPage::Hidden;
@@ -892,6 +1081,7 @@ private:
     std::optional<double> timelineDrag_;
     std::optional<XMFLOAT2> gridPointer_;
     bool volumeDrag_ = false, muteFocused_ = false, quitFocused_ = false;
+    bool videoFavoriteFocused_ = false;
     bool sourceFocus_ = true, joystickFocus_ = false, pointedSource_ = false;
     int selected_ = 0, sourceSelected_ = 0, pointedRow_ = -1, librarySelection_ = 0, volume_ = 100;
     unsigned stereoSamples_ = 0;
@@ -1058,12 +1248,12 @@ private:
         gridWheel_ = 0;
         scrollGrid(0);
         if (!gridView_) populateList();
-        SetWindowTextW(location_, pathName(library_.location()).c_str());
+        SetWindowTextW(location_, libraryLocationLabel().c_str());
         EnableWindow(item(Bookmark), !library_.location().empty());
-        librarySelection_ = library_.location().empty() || library_.entries().empty() ? 0 : shortcutsInLibrary;
+        librarySelection_ = library_.browsingFiles() && !library_.entries().empty() ? libraryShortcutCount() : 0;
         if (page_ == VrPage::Library) {
-            selected_ = library_.location().empty() ? 0 : librarySelection_;
-            sourceFocus_ = library_.location().empty();
+            selected_ = librarySelection_;
+            sourceFocus_ = !library_.browsingFiles();
             invalidatePointer();
         }
         menuDirty_ = true;
@@ -1308,9 +1498,29 @@ private:
         refreshLibrary();
     }
 
-    void load(const fs::path& file) {
+    std::wstring libraryLocationLabel() const {
+        return library_.viewingSavedVideos() ? L"Sauvegardés" : pathName(library_.location());
+    }
+
+    void toggleVideoFavorite() {
+        if (!Library::isVideo(file_)) return;
+        const bool hadSavedVideos = library_.hasSavedVideos();
+        const bool wasViewingSavedVideos = library_.viewingSavedVideos();
+        library_.toggleSavedVideo(file_);
+        if (hadSavedVideos != library_.hasSavedVideos()) {
+            sourceSelected_ += library_.hasSavedVideos() ? 1 : -1;
+            sourceSelected_ = std::clamp(sourceSelected_, 0, std::max(0, static_cast<int>(library_.sources().size()) - 1));
+        }
+        if (wasViewingSavedVideos || !library_.browsingFiles()) refreshLibrary();
+        vrNotice_ = library_.isVideoSaved(file_) ? L"Vidéo ajoutée aux favoris." : L"Vidéo retirée des favoris.";
+        show(vrNotice_);
+        menuDirty_ = true;
+    }
+
+    void load(const fs::path& file, bool fromSavedVideos = false) {
         const auto path = fs::absolute(file);
         media_->load(path);
+        playingSavedVideos_ = fromSavedVideos;
         timelineDrag_.reset();
         volumeDrag_ = false;
         if (path != file_) {
@@ -1329,11 +1539,20 @@ private:
         menuDirty_ = true;
     }
 
+    void activateLibraryEntry(LibraryEntry entry) {
+        if (entry.savedVideos) {
+            library_.openSavedVideos();
+            refreshLibrary();
+        } else if (entry.folder) open(entry.path);
+        else {
+            load(entry.path, library_.viewingSavedVideos());
+            setPage(VrPage::Hidden);
+        }
+    }
+
     void activateEntry(int index) {
         if (index < 0 || index >= static_cast<int>(library_.entries().size())) return;
-        auto entry = library_.entries()[index];
-        if (entry.folder) open(entry.path);
-        else { load(entry.path); setPage(VrPage::Hidden); }
+        activateLibraryEntry(library_.entries()[index]);
     }
 
     void pick(bool folder) {
@@ -1357,6 +1576,7 @@ private:
     }
 
     void center() {
+        cancelMouse();
         cancelPanelDrag();
         yaw_ = pitch_ = roll_ = 0;
         view_.zoom = 1;
@@ -1367,13 +1587,15 @@ private:
 
     void setPage(VrPage next) {
         if (page_ == next) return;
+        cancelMouse();
+        mouseWheel_ = 0;
         cancelPanelDrag();
         if (page_ == VrPage::Library) librarySelection_ = selected_;
         page_ = next;
         timelineDrag_.reset();
         volumeDrag_ = false;
         selected_ = next == VrPage::Library ? librarySelection_ : 0;
-        sourceFocus_ = next == VrPage::Library && library_.location().empty();
+        sourceFocus_ = next == VrPage::Library && !library_.browsingFiles();
         joystickFocus_ = false;
         invalidatePointer();
     }
@@ -1385,6 +1607,7 @@ private:
         panelControl_ = VrUi::PanelControl::None;
         gridPointer_.reset();
         muteFocused_ = false;
+        videoFavoriteFocused_ = false;
         quitFocused_ = false;
         menuDirty_ = true;
         thumbnailViewportDirty_ = true;
@@ -1395,7 +1618,7 @@ private:
         vr_->start(*renderer_);
         setPage(file_.empty() ? VrPage::Library : VrPage::Hidden);
         SetWindowTextW(item(EnterVr), L"Quitter la VR");
-        show(L"Session VR ouverte. Enfile le Rift pour utiliser la manette.");
+        show(L"Session VR ouverte. Souris et manettes actives · F8 pour rendre la souris à Windows.");
     }
 
     void tryAutomaticVr() {
@@ -1414,6 +1637,7 @@ private:
     void vrToggle() {
         autoStarting_ = false;
         if (!vr_ || !vr_->active()) { startVr(); return; }
+        releaseMouse();
         vr_->close();
         setPage(VrPage::Hidden);
         show(L"Session VR fermée.");
@@ -1472,7 +1696,166 @@ private:
         }
     }
 
+    void cancelMouse() {
+        if (mousePanel_) panelLayout_ = *mousePanel_;
+        mousePanel_.reset();
+        if (mouse_.down) {
+            timelineDrag_.reset();
+            volumeDrag_ = false;
+            menuDirty_ = true;
+        }
+        mouse_.down = false;
+    }
+
+    void releaseMouse() {
+        if (!mouseCaptured_) return;
+        mouseCaptured_ = false;
+        cancelMouse();
+        mouse_.active = false;
+        if (GetCapture() == window_) ReleaseCapture();
+        if (GetForegroundWindow() == window_) SetCursorPos(savedCursor_.x, savedCursor_.y);
+    }
+
+    void syncMouse() {
+        if (!vr_->focused() || desktopMouse_ || GetForegroundWindow() != window_ || IsIconic(window_)) {
+            releaseMouse();
+            return;
+        }
+        if (mouseCaptured_ || GetCapture()) return;
+        RECT area{};
+        GetClientRect(window_, &area);
+        mouseCenter_ = {area.right / 2, area.bottom / 2};
+        ClientToScreen(window_, &mouseCenter_);
+        if (!GetCursorPos(&savedCursor_) || !SetCursorPos(mouseCenter_.x, mouseCenter_.y)) return;
+        SetCapture(window_);
+        mouseCaptured_ = GetCapture() == window_;
+    }
+
+    void mouseMove(float dx, float dy, unsigned keys) {
+        if (page_ == VrPage::Hidden) {
+            if (mouse_.down) vr_->rotateVideo(dx, dy, (keys & MK_CONTROL) != 0);
+            return;
+        }
+        if (mousePanel_) {
+            panelLayout_ = VrUi::dragMousePanel(panelLayout_, panelControl_, dx, dy, keys);
+            return;
+        }
+        auto& uv = mouse_.uv;
+        const int height = page_ == VrPage::Timeline ? VrUi::timelineHeight : VrUi::height;
+        uv.x = std::clamp(uv.x + dx / VrUi::width, 0.f, .9999f);
+        uv.y = std::clamp(uv.y + dy / height, 0.f, .9999f);
+        joystickFocus_ = false;
+        vrPoint({uv, false, mouse_.down ? VrUi::Trigger::Held : VrUi::Trigger::Idle});
+    }
+
+    void mouseButton(bool pressed) {
+        if (pressed == mouse_.down) return;
+        mouse_.down = pressed;
+        if (page_ == VrPage::Hidden) return;
+        if (mousePanel_) {
+            mousePanel_.reset();
+            menuDirty_ = true;
+            savePanelLayout();
+            return;
+        }
+        vrPoint({mouse_.uv, pressed, pressed ? VrUi::Trigger::Pressed : VrUi::Trigger::Released});
+        if (pressed && mouse_.down && (panelControl_ == VrUi::PanelControl::Move ||
+            panelControl_ == VrUi::PanelControl::Resize)) {
+            mousePanel_ = panelLayout_;
+            menuDirty_ = true;
+        }
+    }
+
+    void mouseWheel(int delta) {
+        if (mouse_.down) return;
+        if (page_ == VrPage::Hidden || page_ == VrPage::Timeline) {
+            zoom(std::pow(1.1f, float(delta) / WHEEL_DELTA));
+            return;
+        }
+        if (page_ != VrPage::Library || displayedPage_ != page_) return;
+        mouseWheel_ += delta;
+        const int steps = -mouseWheel_ / WHEEL_DELTA;
+        mouseWheel_ %= WHEEL_DELTA;
+        if (!steps) return;
+        sourceFocus_ = mouse_.uv.x * VrUi::width < VrUi::sourcesRight;
+        if (displayedGrid_ && !sourceFocus_) {
+            const int count = vrEntryCount();
+            const int first = std::clamp(displayedFirstCard_ + steps * VrUi::gridColumns, 0,
+                VrUi::firstCard(count, count - 1));
+            selected_ = libraryShortcutCount() + std::min(std::max(0, count - 1), first + VrUi::gridColumns);
+        } else {
+            const auto& column = sourceFocus_ ? displayedSources_ : displayedFiles_;
+            const int first = std::clamp(column.first + steps, 0, std::max(0, column.count - VrUi::rows));
+            (sourceFocus_ ? sourceSelected_ : selected_) = std::min(std::max(0, column.count - 1), first + VrUi::rows / 2);
+        }
+        joystickFocus_ = false;
+        menuDirty_ = true;
+        vrMenu();
+        vrPoint({mouse_.uv});
+    }
+
+    bool vrMouse(const MSG& msg) {
+        if (msg.message < WM_MOUSEFIRST || msg.message > WM_MOUSELAST) return false;
+        if (vr_->controllerBusy()) return true;
+        if (msg.message == WM_MOUSEMOVE) {
+            POINT pos{};
+            if (!GetCursorPos(&pos) || (pos.x == mouseCenter_.x && pos.y == mouseCenter_.y)) return true;
+            SetCursorPos(mouseCenter_.x, mouseCenter_.y);
+            mouseMove(float(pos.x - mouseCenter_.x), float(pos.y - mouseCenter_.y), GET_KEYSTATE_WPARAM(msg.wParam));
+        } else if (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONUP) {
+            mouseButton(msg.message == WM_LBUTTONDOWN);
+        } else if (msg.message == WM_MOUSEWHEEL) {
+            mouseWheel(GET_WHEEL_DELTA_WPARAM(msg.wParam));
+        } else if (!mouse_.down && msg.message == WM_RBUTTONDOWN) {
+            vrCommand(page_ == VrPage::Timeline ? VrCommand::Back : VrCommand::Timeline);
+        } else if (!mouse_.down && msg.message == WM_MBUTTONDOWN) center();
+        if (!mouse_.active) menuDirty_ = true;
+        mouse_.active = true;
+        mouseUntil_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        return true;
+    }
+
+    bool vrKey(WPARAM key, bool ctrl, bool shift, bool repeat) {
+        if (key == VK_F8) {
+            if (!repeat) {
+                desktopMouse_ = !desktopMouse_;
+                syncMouse();
+                show(desktopMouse_ ? L"Souris Windows · F8 pour revenir au casque" : L"Souris VR · F8 pour revenir à Windows");
+            }
+            return true;
+        }
+        if (desktopMouse_) return false;
+        if (key == VK_ESCAPE) {
+            if (!repeat) vrCommand(VrCommand::Back);
+            return true;
+        }
+        if (mouse_.down || timelineDrag_ || volumeDrag_ || panelDrag_) return true;
+        switch (key) {
+        case VK_UP: case VK_DOWN: volume(volume_ + (key == VK_UP ? 5 : -5)); break;
+        case VK_LEFT: case VK_RIGHT: {
+            const int direction = key == VK_LEFT ? -1 : 1;
+            if (ctrl) {
+                if (!repeat) adjacentFile(direction);
+            } else if (!file_.empty()) seek(direction * (shift ? 30 : 5));
+            break;
+        }
+        case VK_SPACE: if (!repeat) command(Play); break;
+        case 'M': if (!repeat) command(Mute); break;
+        case 'Z': view_.zoom = 1; break;
+        case 'R':
+            if (!repeat) {
+                if (ctrl) resetPanelLayout();
+                else if (vr_) vr_->recenter();
+            }
+            break;
+        default: return false;
+        }
+        return true;
+    }
+
     bool shortcuts(const MSG& msg) {
+        if (vr_ && vr_->focused() && vrKey(msg.wParam, GetKeyState(VK_CONTROL) < 0,
+            GetKeyState(VK_SHIFT) < 0, (msg.lParam & (1L << 30)) != 0)) return true;
         if (msg.hwnd == item(Entries) && msg.wParam == VK_RETURN) {
             command(Entries, LBN_DBLCLK);
             return true;
@@ -1517,18 +1900,23 @@ private:
         if (page_ == VrPage::Playback) {
             const auto duration = media_->duration();
             const double position = timelineDrag_ ? *timelineDrag_ * duration : media_->time();
-            return {
+            std::vector<VrRow> rows{
                 {L"← Bibliothèque", VrAction::Library},
                 {media_->paused() ? L"Lire" : L"Mettre en pause", VrAction::Play},
                 {timeLabel(position) + L" / " + timeLabel(duration), VrAction::Timeline},
                 {L"Format vidéo", VrAction::Format},
                 {L"Reculer de 10 secondes", VrAction::Rewind}, {L"Avancer de 10 secondes", VrAction::Advance},
-                {L"Vidéo précédente du dossier", VrAction::PreviousFile}, {L"Vidéo suivante du dossier", VrAction::NextFile},
+                {L"Vidéo précédente", VrAction::PreviousFile}, {L"Vidéo suivante", VrAction::NextFile},
                 {L"Recentrer la vue", VrAction::Center}, {L"Couper ou rétablir le son", VrAction::Mute},
                 {L"Baisser le volume   ·   " + std::to_wstring(volume_) + L" %", VrAction::Quieter},
                 {L"Monter le volume   ·   " + std::to_wstring(volume_) + L" %", VrAction::Louder},
                 {L"Masquer le menu", VrAction::Resume},
             };
+            if (Library::isVideo(file_)) {
+                const bool saved = library_.isVideoSaved(file_);
+                rows.insert(rows.begin() + 3, {videoFavoriteLabel(saved), VrAction::VideoFavorite, -1, saved});
+            }
+            return rows;
         }
         if (page_ == VrPage::Settings) {
             const auto fov = L"   ·   " + std::to_wstring(std::lround(fieldOfView(view_))) + L"°";
@@ -1558,8 +1946,12 @@ private:
         return {(entry.folder ? L"▸  " : L"     ") + entry.label, VrAction::Entry, index};
     }
 
+    int libraryShortcutCount() const {
+        return library_.location().empty() ? folderShortcuts - 1 : folderShortcuts;
+    }
+
     int vrEntryCount() const {
-        return page_ == VrPage::Library && !library_.location().empty()
+        return page_ == VrPage::Library && library_.browsingFiles()
             ? static_cast<int>(library_.entries().size()) : 0;
     }
 
@@ -1574,8 +1966,9 @@ private:
         if (grid) {
             rows[1].label = L"↑ Parent";
             rows[3].label = L"Réglages";
-            rows[5].label = rows[5].label.front() == L'★' ? L"★ Favori" : L"☆ Favori";
-            return {std::move(rows), 0, shortcutsInLibrary + vrEntryCount(), selected_};
+            if (!library_.location().empty())
+                rows.back().label = library_.currentIsBookmarked() ? L"★ Favori" : L"☆ Favori";
+            return {std::move(rows), 0, libraryShortcutCount() + vrEntryCount(), selected_};
         }
         const int shortcuts = static_cast<int>(rows.size());
         const int count = shortcuts + vrEntryCount();
@@ -1590,23 +1983,36 @@ private:
     std::vector<VrRow> sourceRows() const {
         std::vector<VrRow> rows;
         const auto& sources = library_.sources();
-        for (int i = 0; i < static_cast<int>(sources.size()); ++i)
-            rows.push_back({sources[i].label, VrAction::Source, i});
+        for (int i = 0; i < static_cast<int>(sources.size()); ++i) {
+            const bool active = sources[i].savedVideos && library_.viewingSavedVideos();
+            rows.push_back({sources[i].label, VrAction::Source, i, active});
+        }
         return rows;
     }
 
     void adjacentFile(int direction) {
         if (file_.empty()) return;
-        if (library_.location() != file_.parent_path()) open(file_.parent_path());
-        const auto& rows = library_.entries();
-        const auto current = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.path == file_; });
-        if (current != rows.end()) {
-            for (int i = static_cast<int>(current - rows.begin()) + direction;
-                 i >= 0 && i < static_cast<int>(rows.size()); i += direction) {
-                if (!rows[i].folder && Library::isVideo(rows[i].path)) { activateEntry(i); return; }
+        if (playingSavedVideos_) {
+            if (!library_.viewingSavedVideos() && library_.hasSavedVideos()) {
+                library_.openSavedVideos();
+                refreshLibrary();
+            }
+        } else if (library_.location() != file_.parent_path()) {
+            open(file_.parent_path());
+        }
+        if (!playingSavedVideos_ || library_.viewingSavedVideos()) {
+            const auto& rows = library_.entries();
+            const auto isVideo = [](const LibraryEntry& row) { return !row.folder && Library::isVideo(row.path); };
+            const auto current = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.path == file_; });
+            const int count = static_cast<int>(rows.size());
+            int index = current == rows.end() ? (direction > 0 ? -1 : 0) : static_cast<int>(current - rows.begin());
+            for (int checked = 0; checked < count; ++checked) {
+                index = (index + direction + count) % count;
+                if (isVideo(rows[index])) { activateEntry(index); return; }
             }
         }
-        vrNotice_ = direction < 0 ? L"Le dossier n’a pas de vidéo précédente." : L"Le dossier n’a pas de vidéo suivante.";
+        vrNotice_ = direction < 0 ? L"Aucune vidéo précédente." : L"Aucune vidéo suivante.";
+        menuDirty_ = true;
     }
 
     void volume(int value) {
@@ -1641,13 +2047,13 @@ private:
         case VrAction::Settings: setPage(VrPage::Settings); break;
         case VrAction::Source:
             if (row.entry >= 0 && row.entry < static_cast<int>(library_.sources().size())) {
-                const auto path = library_.sources()[row.entry].path;
                 sourceSelected_ = row.entry;
-                open(path);
+                activateLibraryEntry(library_.sources()[row.entry]);
             }
             break;
         case VrAction::Entry: activateEntry(row.entry); break;
         case VrAction::Favorite: command(Bookmark); break;
+        case VrAction::VideoFavorite: toggleVideoFavorite(); break;
         case VrAction::Auto: applyProjection(0); applyStereo(0); restartStereoScan(); refreshSettings(); break;
         case VrAction::Format:
             if (file_.empty()) vrNotice_ = L"Ouvre une vidéo pour régler son format.";
@@ -1721,13 +2127,14 @@ private:
                 }
                 break;
             case VrCommand::Back:
+                cancelMouse();
                 cancelPanelDrag();
                 vrNotice_.clear();
                 menuDirty_ = true;
                 if (page_ == VrPage::Timeline) setPage(VrPage::Hidden);
                 else if (page_ == VrPage::Format || page_ == VrPage::Projection || page_ == VrPage::Stereo) closeFormat();
                 else if (page_ != VrPage::Library) setPage(VrPage::Library);
-                else if (!library_.location().empty()) command(Up);
+                else if (library_.browsingFiles()) command(Up);
                 else if (media_->ready()) setPage(VrPage::Hidden);
                 break;
             case VrCommand::Recenter: center(); break;
@@ -1739,12 +2146,12 @@ private:
             case VrCommand::FocusFiles:
                 if (page_ == VrPage::Library) {
                     const bool left = input == VrCommand::FocusSources;
-                    if (gridView_ && !library_.location().empty() && !sourceFocus_) {
+                    if (gridView_ && library_.browsingFiles() && !sourceFocus_) {
                         const int column = selected_ % VrUi::gridColumns;
                         if (left && column == 0) sourceFocus_ = true;
                         else if (left) --selected_;
                         else if (column < VrUi::gridColumns - 1)
-                            selected_ = std::min(selected_ + 1, shortcutsInLibrary + vrEntryCount() - 1);
+                            selected_ = std::min(selected_ + 1, libraryShortcutCount() + vrEntryCount() - 1);
                     } else sourceFocus_ = left;
                     joystickFocus_ = true;
                     menuDirty_ = true;
@@ -1756,7 +2163,7 @@ private:
                 const int count = sources ? static_cast<int>(library_.sources().size())
                     : static_cast<int>(vrRows().size()) + vrEntryCount();
                 auto& index = sources ? sourceSelected_ : selected_;
-                const bool rowNavigation = !sources && gridView_ && page_ == VrPage::Library && !library_.location().empty();
+                const bool rowNavigation = !sources && gridView_ && page_ == VrPage::Library && library_.browsingFiles();
                 const int step = rowNavigation ? VrUi::gridColumns : 1;
                 const bool up = input == VrCommand::Previous;
                 if (!rowNavigation || (up ? index >= step : index / step < (count - 1) / step))
@@ -1772,8 +2179,8 @@ private:
                     const auto rows = sources ? sourceRows() : vrRows();
                     const int index = sources ? sourceSelected_ : selected_;
                     if (index >= 0 && index < static_cast<int>(rows.size())) activateVrRow(rows[index]);
-                    else if (!sources && index >= shortcutsInLibrary && index - shortcutsInLibrary < vrEntryCount())
-                        activateVrRow(vrEntryRow(index - shortcutsInLibrary));
+                    else if (!sources && index >= libraryShortcutCount() && index - libraryShortcutCount() < vrEntryCount())
+                        activateVrRow(vrEntryRow(index - libraryShortcutCount()));
                 }
                 break;
             }
@@ -1797,6 +2204,7 @@ private:
     }
 
     void resetPanelLayout() {
+        cancelMouse();
         panelDrag_.reset();
         panelLayout_ = {};
         if (vr_) vr_->recenterPanel();
@@ -1815,10 +2223,12 @@ private:
         try {
             const auto& pointer = event.uv;
             if (event.trigger == VrUi::Trigger::Cancelled) {
+                cancelMouse();
                 cancelPanelDrag();
                 timelineDrag_.reset();
                 volumeDrag_ = false;
                 muteFocused_ = false;
+                videoFavoriteFocused_ = false;
                 quitFocused_ = false;
                 pointedRow_ = -1;
                 panelControl_ = VrUi::PanelControl::None;
@@ -1827,7 +2237,7 @@ private:
             }
             if (panelDrag_) {
                 if (event.panelRay && (event.trigger == VrUi::Trigger::Held || event.trigger == VrUi::Trigger::Released)) {
-                    if (const auto updated = panelDrag_->update(*event.panelRay)) panelLayout_ = *updated;
+                    if (const auto updated = panelDrag_->update(*event.panelRay, event.depthStep)) panelLayout_ = *updated;
                 }
                 if (event.trigger == VrUi::Trigger::Released) {
                     panelDrag_.reset();
@@ -1893,6 +2303,16 @@ private:
                     muteFocused_ = overMute;
                     menuDirty_ = true;
                 }
+                const bool overFavorite = pointer && samePage && Library::isVideo(file_) &&
+                    VrUi::hitRect(pointer->x, pointer->y, VrUi::videoFavoriteRect(), surface);
+                if (videoFavoriteFocused_ != overFavorite) {
+                    videoFavoriteFocused_ = overFavorite;
+                    menuDirty_ = true;
+                }
+                if (overFavorite) {
+                    if (event.confirm) toggleVideoFavorite();
+                    return;
+                }
                 if (event.confirm && event.trigger == VrUi::Trigger::Idle) command(Play);
                 if (event.confirm && event.trigger == VrUi::Trigger::Pressed) {
                     if (pointer && VrUi::hitsTimeline(pointer->x, pointer->y)) beginTimelineDrag(pointer->x);
@@ -1915,7 +2335,7 @@ private:
                 if (!joystickFocus_ || !gridPointer_) gridPointer_ = pointer;
             }
             int viewButton = -1;
-            if (pointer && samePage && library && !library_.location().empty()) {
+            if (pointer && samePage && library && library_.browsingFiles()) {
                 for (const bool grid : {false, true}) {
                     if (VrUi::hitRect(pointer->x, pointer->y, VrUi::viewButtonRect(grid))) viewButton = grid;
                 }
@@ -1936,13 +2356,13 @@ private:
             int hit = -1;
             if (pointer && samePage) {
                 if (cards) {
-                    for (int i = 0; i < shortcutsInLibrary; ++i) {
+                    for (int i = 0; i < libraryShortcutCount(); ++i) {
                         if (VrUi::hitRect(pointer->x, pointer->y, VrUi::shortcutRect(i))) hit = i;
                     }
                     for (int i = 0; i < VrUi::gridColumns * VrUi::gridRows; ++i) {
                         const int index = displayedFirstCard_ + i;
                         if (index < vrEntryCount() && VrUi::hitRect(pointer->x, pointer->y, VrUi::cardRect(i)))
-                            hit = shortcutsInLibrary + index;
+                            hit = libraryShortcutCount() + index;
                     }
                 } else {
                     hit = VrUi::hitRow(pointer->x, pointer->y, column.count, column.selected, left, right);
@@ -1958,8 +2378,8 @@ private:
                 if (event.confirm) joystickFocus_ = false;
             }
             if (event.confirm && hit >= 0) {
-                const auto row = cards && hit >= shortcutsInLibrary
-                    ? vrEntryRow(hit - shortcutsInLibrary) : column.rows[hit - column.first];
+                const auto row = cards && hit >= libraryShortcutCount()
+                    ? vrEntryRow(hit - libraryShortcutCount()) : column.rows[hit - column.first];
                 if (row.action == VrAction::Timeline && event.trigger == VrUi::Trigger::Pressed) {
                     beginTimelineDrag(pointer->x);
                 } else activateVrRow(row, pointer->x);
@@ -1979,8 +2399,8 @@ private:
             : page_ == VrPage::Projection ? L"Projection" : page_ == VrPage::Stereo ? L"Disposition 3D"
             : page_ == VrPage::Format ? L"Format vidéo" : L"Bibliothèque";
         const bool library = page_ == VrPage::Library;
-        auto subtitle = library && library_.location().empty() ? std::wstring(L"Choisis un disque à gauche")
-            : library || file_.empty() ? pathName(library_.location()) : file_.filename().wstring();
+        auto subtitle = library && !library_.browsingFiles() ? std::wstring(L"Choisis une source à gauche")
+            : library || file_.empty() ? libraryLocationLabel() : file_.filename().wstring();
         if (page_ == VrPage::Format || page_ == VrPage::Projection || page_ == VrPage::Stereo) {
             subtitle = std::wstring(projectionName(view_.projection)) + L"   ·   " + stereoName(view_.stereo);
         }
@@ -1991,9 +2411,9 @@ private:
             const double position = timelineDrag_ ? *timelineDrag_ * duration : media_->time();
             subtitle = timeLabel(position) + L" / " + timeLabel(duration);
         }
-        const bool viewButtons = library && !library_.location().empty();
+        const bool viewButtons = library && library_.browsingFiles();
         const bool grid = viewButtons && gridView_;
-        const int firstCard = grid ? VrUi::firstCard(vrEntryCount(), selected_ - shortcutsInLibrary) : 0;
+        const int firstCard = grid ? VrUi::firstCard(vrEntryCount(), selected_ - libraryShortcutCount()) : 0;
         if (displayedGrid_ != grid || displayedFirstCard_ != firstCard) thumbnailViewportDirty_ = true;
         displayedGrid_ = grid;
         displayedFirstCard_ = firstCard;
@@ -2017,12 +2437,14 @@ private:
         const auto highlighted = usePointer ? pointedRow_ : joystickFocus_ ? (highlightSources ? sourceSelected_ : selected_) : -1;
         displayedFiles_.highlighted = highlightSources ? -1 : highlighted;
         displayedSources_.highlighted = highlightSources ? highlighted : -1;
+        const auto videoSaved = compact && Library::isVideo(file_) ? std::optional(library_.isVideoSaved(file_)) : std::nullopt;
         menuTexture_->update(title, subtitle, displayedFiles_, library ? &displayedSources_ : nullptr,
             progress, timelineDrag_.has_value(), playback,
-            compact ? std::optional(MenuTexture::AudioControls{volume_, media_->muted(), volumeDrag_, muteFocused_}) : std::nullopt,
+            compact ? std::optional(MenuTexture::TimelineControls{volume_, media_->muted(), volumeDrag_, muteFocused_,
+                videoSaved, videoFavoriteFocused_, vrNotice_}) : std::nullopt,
             viewButtons ? std::optional(MenuTexture::LibraryGrid{library_.entries(), thumbnails_,
                 displayedGrid_, displayedFirstCard_, pointedView_, thumbnailPointVr_ ? thumbnailPoint_ : -1,
-                thumbnailFrame_}) : std::nullopt, quitFocused_, panelControl_, panelDrag_.has_value());
+                thumbnailFrame_}) : std::nullopt, quitFocused_, panelControl_, panelDrag_ || mousePanel_, mouse_.active);
         displayedPage_ = page_;
         menuDirty_ = false;
         menuRefreshAt_ = now + std::chrono::milliseconds(250);
@@ -2031,6 +2453,7 @@ private:
 
     void dispatch(const MSG& msg) {
         try {
+            if (mouseCaptured_ && vrMouse(msg)) return;
             if (msg.message == WM_MOUSEWHEEL && gridView_ && !IsIconic(window_)) {
                 RECT bounds{};
                 GetWindowRect(grid_, &bounds);
@@ -2101,16 +2524,23 @@ private:
         bool synchronized = false;
         try {
             updateMedia();
-            synchronized = vr_->frame(*renderer_, *media_, view_, panelLayout_,
+            if (!mouse_.down && page_ == VrPage::Timeline &&
+                std::chrono::steady_clock::now() >= mouseUntil_) mouse_.active = false;
+            const bool usingMouse = mouse_.active;
+            synchronized = vr_->frame(*renderer_, *media_, view_, panelLayout_, mouse_,
                 [&](auto input) { vrCommand(input); }, [&] {
                     if (page_ == VrPage::Hidden) return VrUi::Surface::None;
                     return page_ == VrPage::Timeline ? VrUi::Surface::Timeline : VrUi::Surface::Full;
                 },
-                [&](const auto& pointer) { vrPoint(pointer); }, [&] { return vrMenu(); });
+                [&](const auto& pointer) { vrPoint(pointer); }, [&] {
+                    if (usingMouse != mouse_.active) menuDirty_ = true;
+                    return vrMenu();
+                });
         } catch (const std::exception& error) {
             vr_->close();
             show(wide(error.what()));
         }
+        syncMouse();
         if (!vr_->active()) {
             setPage(VrPage::Hidden);
             SetWindowTextW(item(EnterVr), L"Entrer en VR");
@@ -2149,7 +2579,7 @@ private:
         const auto& entries = library_.entries();
         const bool overVrGrid = immersive && gridView_ && page_ == VrPage::Library &&
             displayedPage_ == page_ && displayedGrid_ && !pointedSource_ && !joystickFocus_ && !quitFocused_;
-        int index = overVrGrid && pointedRow_ >= shortcutsInLibrary ? pointedRow_ - shortcutsInLibrary : -1;
+        int index = overVrGrid && pointedRow_ >= libraryShortcutCount() ? pointedRow_ - libraryShortcutCount() : -1;
         const bool vr = index >= 0;
         if (index < 0 && desktop) {
             POINT pointer{};
@@ -2196,7 +2626,7 @@ private:
                 displayedFirstCard_ + VrUi::gridColumns * VrUi::gridRows);
             for (int i = displayedFirstCard_; i < end; ++i) indices.push_back(i);
         }
-        if (desktop && !library_.location().empty()) {
+        if (desktop && library_.browsingFiles()) {
             RECT area{};
             GetClientRect(grid_, &area);
             const auto [first, end] = desktopVisible(area.bottom);
@@ -2215,6 +2645,8 @@ private:
 
     LRESULT message(UINT event, WPARAM w, LPARAM l) {
         switch (event) {
+        case WM_ACTIVATEAPP: if (!w) releaseMouse(); break;
+        case WM_CAPTURECHANGED: if (reinterpret_cast<HWND>(l) != window_) releaseMouse(); break;
         case WM_CREATE: create(); return 0;
         case WM_SIZE: layout(LOWORD(l), HIWORD(l)); return 0;
         case WM_GETMINMAXINFO: reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize = {925, 550}; return 0;
@@ -2224,7 +2656,7 @@ private:
             if (w == DBT_DEVNODES_CHANGED || w == DBT_DEVICEARRIVAL || w == DBT_DEVICEREMOVECOMPLETE) {
                 library_.refreshSources();
                 sourceSelected_ = std::min(sourceSelected_, std::max(0, static_cast<int>(library_.sources().size()) - 1));
-                if (library_.location().empty()) refreshLibrary();
+                if (!library_.browsingFiles()) refreshLibrary();
                 else invalidatePointer();
             }
             return TRUE;
@@ -2408,9 +2840,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             } else if (options[0] == L"--self-test-ui" && options.size() == 2) {
                 testThumbnailFormats();
                 TestBookmarksFile bookmarks;
+                const auto initial = fs::absolute(options[1]);
                 Player player(true, bookmarks.path);
-                player.run(instance, SW_HIDE, fs::absolute(options[1]), true);
-                writeDiagnostic(L"Tests sans casque : placement et taille du menu VR, préférences, grille, miniatures, favoris, lecture et fermeture.");
+                player.run(instance, SW_HIDE, initial, true);
+                if (Library::isVideo(initial)) {
+                    const fs::path videosFile = bookmarks.path.wstring() + L".videos";
+                    const auto otherVideo = initial.parent_path() / L"Autre dossier" / L"Vidéo préférée.mp4";
+                    Library library(bookmarks.path, videosFile);
+                    if (library.hasSavedVideos()) throw std::runtime_error("Le retrait du favori n’a pas été enregistré.");
+                    library.open(initial.parent_path());
+                    library.toggleBookmark();
+                    library.toggleSavedVideo(initial);
+                    library.toggleSavedVideo(otherVideo);
+                    Library reopened(bookmarks.path, videosFile);
+                    reopened.open(initial.parent_path());
+                    if (!reopened.currentIsBookmarked()) throw std::runtime_error("Le dossier favori n’a pas été conservé.");
+                    reopened.openSavedVideos();
+                    if (reopened.entries().size() != 2 || !reopened.isVideoSaved(initial) || !reopened.isVideoSaved(otherVideo))
+                        throw std::runtime_error("Les vidéos sauvegardées n’ont pas été rechargées.");
+                    reopened.toggleSavedVideo(initial);
+                    if (reopened.entries().size() != 1 || reopened.entries().front().path != otherVideo)
+                        throw std::runtime_error("Le retrait a modifié une autre vidéo sauvegardée.");
+                }
+                writeDiagnostic(L"Tests sans casque : placement et taille du menu VR, préférences, grille, miniatures, favoris, navigation vidéo, lecture et fermeture.");
             } else if (options[0] == L"--inspect-format" && options.size() == 2 && fs::is_regular_file(options[1])) {
                 const auto format = detectFormat(options[1]);
                 std::wostringstream report;

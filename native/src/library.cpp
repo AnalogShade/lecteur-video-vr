@@ -28,18 +28,50 @@ fs::path Library::settingsFile() {
     return result;
 }
 
-Library::Library(fs::path bookmarksFile) : bookmarksFile_(std::move(bookmarksFile)) {
-    std::ifstream input(bookmarksFile_, std::ios::binary);
-    std::string line;
-    while (std::getline(input, line)) {
-        if (!line.empty()) bookmarks_.emplace_back(wide(line.c_str()));
-    }
-    open({});
-}
-
 namespace {
 bool samePath(const fs::path& first, const fs::path& second) {
     return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+auto findPath(const std::vector<fs::path>& paths, const fs::path& path) {
+    return std::find_if(paths.begin(), paths.end(), [&](const auto& entry) { return samePath(entry, path); });
+}
+
+std::vector<fs::path> loadPaths(const fs::path& file) {
+    std::ifstream input(file, std::ios::binary);
+    std::vector<fs::path> paths;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty()) paths.emplace_back(wide(line.c_str()));
+    }
+    return paths;
+}
+
+void togglePath(const fs::path& path, std::vector<fs::path>& paths, const fs::path& file) {
+    auto next = paths;
+    const auto existing = findPath(next, path);
+    if (existing == next.end()) next.push_back(path);
+    else next.erase(existing);
+
+    fs::create_directories(file.parent_path());
+    auto temp = file;
+    temp += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+    {
+        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        for (const auto& entry : next) output << entry.u8string() << '\n';
+        output.close();
+        if (!output) {
+            std::error_code ignored;
+            fs::remove(temp, ignored);
+            throw std::runtime_error("Impossible d’enregistrer les favoris.");
+        }
+    }
+    if (!MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ignored;
+        fs::remove(temp, ignored);
+        throw std::runtime_error("Impossible de remplacer le fichier des favoris.");
+    }
+    paths = std::move(next);
 }
 
 std::wstring lowercaseExtension(const fs::path& path) {
@@ -47,6 +79,13 @@ std::wstring lowercaseExtension(const fs::path& path) {
     for (auto& c : result) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
     return result;
 }
+}
+
+Library::Library(fs::path bookmarksFile, fs::path savedVideosFile)
+    : bookmarksFile_(std::move(bookmarksFile)), savedVideosFile_(std::move(savedVideosFile)),
+      bookmarks_(loadPaths(bookmarksFile_)), savedVideos_(loadPaths(savedVideosFile_)) {
+    refreshSavedVideoEntries();
+    refreshSources();
 }
 
 bool Library::isVideo(const fs::path& path) {
@@ -69,6 +108,7 @@ bool Library::isMedia(const fs::path& path) {
 
 void Library::refreshSources() {
     std::vector<LibraryEntry> result;
+    if (hasSavedVideos()) result.push_back({{}, L"★  Sauvegardés", true, true});
     const DWORD drives = GetLogicalDrives();
     for (int index = 0; index < 26; ++index) {
         if (!(drives & (1u << index))) continue;
@@ -118,6 +158,14 @@ void Library::open(const fs::path& folder) {
     }
     entries_ = std::move(result);
     location_ = folder;
+    viewingSavedVideos_ = false;
+}
+
+void Library::openSavedVideos() {
+    if (!hasSavedVideos()) return;
+    location_.clear();
+    entries_.clear();
+    viewingSavedVideos_ = true;
 }
 
 void Library::up() {
@@ -126,31 +174,33 @@ void Library::up() {
 }
 
 bool Library::currentIsBookmarked() const {
-    return !location_.empty() && std::any_of(bookmarks_.begin(), bookmarks_.end(), [&](const auto& path) {
-        return samePath(path, location_);
-    });
+    return !location_.empty() && findPath(bookmarks_, location_) != bookmarks_.end();
 }
 
 void Library::toggleBookmark() {
     if (location_.empty()) return;
-    auto next = bookmarks_;
-    const auto existing = std::find_if(next.begin(), next.end(), [&](const auto& p) {
-        return samePath(p, location_);
-    });
-    if (existing == next.end()) next.push_back(location_);
-    else next.erase(existing);
-
-    fs::create_directories(bookmarksFile_.parent_path());
-    auto temp = bookmarksFile_;
-    temp += L".tmp";
-    {
-        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-        for (const auto& path : next) output << path.u8string() << '\n';
-        output.close();
-        if (!output) throw std::runtime_error("Impossible d’enregistrer les dossiers favoris.");
-    }
-    if (!MoveFileExW(temp.c_str(), bookmarksFile_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-        throw std::runtime_error("Impossible de remplacer le fichier des dossiers favoris.");
-    bookmarks_ = std::move(next);
+    togglePath(location_, bookmarks_, bookmarksFile_);
     refreshSources();
+}
+
+bool Library::isVideoSaved(const fs::path& video) const {
+    return findPath(savedVideos_, video) != savedVideos_.end();
+}
+
+void Library::toggleSavedVideo(const fs::path& video) {
+    if (!isVideo(video)) return;
+    const bool hadSavedVideos = hasSavedVideos();
+    togglePath(video, savedVideos_, savedVideosFile_);
+    refreshSavedVideoEntries();
+    if (hadSavedVideos != hasSavedVideos()) {
+        if (!hasSavedVideos()) viewingSavedVideos_ = false;
+        refreshSources();
+    }
+}
+
+void Library::refreshSavedVideoEntries() {
+    savedVideoEntries_.clear();
+    for (const auto& path : savedVideos_) {
+        savedVideoEntries_.push_back({path, path.filename().wstring(), false});
+    }
 }

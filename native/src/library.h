@@ -30,28 +30,40 @@ struct LibraryEntry {
     fs::path path;
     std::wstring label;
     bool folder;
+    bool savedVideos = false;
 };
 
 class Library {
 public:
-    explicit Library(fs::path bookmarksFile);
+    Library(fs::path bookmarksFile, fs::path savedVideosFile);
     void open(const fs::path& folder);
+    void openSavedVideos();
     void up();
     void toggleBookmark();
     bool currentIsBookmarked() const;
+    void toggleSavedVideo(const fs::path& video);
+    bool isVideoSaved(const fs::path& video) const;
+    bool hasSavedVideos() const { return !savedVideos_.empty(); }
+    bool viewingSavedVideos() const { return viewingSavedVideos_; }
+    bool browsingFiles() const { return viewingSavedVideos_ || !location_.empty(); }
     void refreshSources();
     const fs::path& location() const { return location_; }
-    const std::vector<LibraryEntry>& entries() const { return location_.empty() ? sources_ : entries_; }
+    const std::vector<LibraryEntry>& entries() const {
+        return viewingSavedVideos_ ? savedVideoEntries_ : location_.empty() ? sources_ : entries_;
+    }
     const std::vector<LibraryEntry>& sources() const { return sources_; }
     static bool isMedia(const fs::path& path);
     static bool isVideo(const fs::path& path);
     static fs::path settingsFile();
 
 private:
+    void refreshSavedVideoEntries();
+
     fs::path location_;
-    fs::path bookmarksFile_;
-    std::vector<fs::path> bookmarks_;
-    std::vector<LibraryEntry> entries_, sources_;
+    fs::path bookmarksFile_, savedVideosFile_;
+    std::vector<fs::path> bookmarks_, savedVideos_;
+    std::vector<LibraryEntry> entries_, sources_, savedVideoEntries_;
+    bool viewingSavedVideos_ = false;
 };
 
 std::wstring wide(const char* s);

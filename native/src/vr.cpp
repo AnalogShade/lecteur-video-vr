@@ -59,12 +59,14 @@ struct Vr::State {
     std::array<Swapchain, 2> eyes{};
     Swapchain menuSurface;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    bool running = false;
+    bool running = false, focused = false;
+    std::optional<XMFLOAT2> restingAim;
     bool pendingCenter = true;
     VrUi::Surface placedSurface = VrUi::Surface::None;
     XrPosef panel = identity;
     std::optional<XrPosef> fullPanelAnchor;
     int grabbing = -1;
+    XrTime lastPointerTime = 0;
     int stickStep = 0;
     std::chrono::steady_clock::time_point repeatAt{};
     XMFLOAT4 orientation{0, 0, 0, 1}, startHand{0, 0, 0, 1}, startView{0, 0, 0, 1};
@@ -171,7 +173,7 @@ struct Vr::State {
         }
         if (session) xrDestroySession(session);
         session = XR_NULL_HANDLE;
-        running = false;
+        focused = running = false;
         placedSurface = VrUi::Surface::None;
         fullPanelAnchor.reset();
         triggerHeld.fill(false);
@@ -195,6 +197,7 @@ struct Vr::State {
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 const auto& change = reinterpret_cast<const XrEventDataSessionStateChanged&>(event);
                 if (change.session == session) {
+                    focused = change.state == XR_SESSION_STATE_FOCUSED;
                     if (change.state == XR_SESSION_STATE_READY) {
                         XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
                         begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -230,9 +233,16 @@ struct Vr::State {
         return {swap.handle, {{0, 0}, {static_cast<int32_t>(swap.width), static_cast<int32_t>(swap.height)}}, 0};
     }
 
+    void placeFullPanel(const VrUi::PanelLayout& layout) {
+        const auto anchor = rotation(fullPanelAnchor->orientation);
+        XMFLOAT4 q;
+        XMStoreFloat4(&q, XMQuaternionMultiply(XMLoadFloat4(&layout.orientation), XMLoadFloat4(&anchor)));
+        panel = {{q.x, q.y, q.z, q.w}, panelPosition(*fullPanelAnchor, layout.position)};
+    }
+
     bool placePanel(XrTime time, VrUi::Surface surface, const VrUi::PanelLayout& layout) {
         if (surface == VrUi::Surface::Full && fullPanelAnchor) {
-            panel = {fullPanelAnchor->orientation, panelPosition(*fullPanelAnchor, layout.position)};
+            placeFullPanel(layout);
             placedSurface = surface;
             return true;
         }
@@ -247,9 +257,10 @@ struct Vr::State {
         XMFLOAT4 orientation;
         XMStoreFloat4(&orientation, level);
         const XrPosef anchor{{orientation.x, orientation.y, orientation.z, orientation.w}, head.pose.position};
-        if (surface == VrUi::Surface::Full) fullPanelAnchor = anchor;
-        panel = {anchor.orientation, panelPosition(anchor, surface == VrUi::Surface::Full ?
-            layout.position : XMFLOAT3{0, -.49f, -2.f})};
+        if (surface == VrUi::Surface::Full) {
+            fullPanelAnchor = anchor;
+            placeFullPanel(layout);
+        } else panel = {anchor.orientation, panelPosition(anchor, {0, -.49f, -2.f})};
         placedSurface = surface;
         return true;
     }
@@ -269,19 +280,19 @@ struct Vr::State {
         VrUi::PanelRay ray;
         XMStoreFloat3(&ray.origin, XMVector3Rotate(position, inverse));
         XMStoreFloat3(&ray.direction, XMVector3Rotate(direction, inverse));
+        XMStoreFloat4(&ray.orientation, XMQuaternionMultiply(XMLoadFloat4(&aimRotation), inverse));
         return ray;
     }
 
     std::optional<XMFLOAT2> pointAtPanel(const std::optional<VrUi::PanelRay>& ray, const VrUi::PanelLayout& layout,
                                        bool insidePanel = true) const {
         if (!ray) return std::nullopt;
-        auto position = XMLoadFloat3(&ray->origin);
         const bool full = placedSurface == VrUi::Surface::Full;
-        if (full) position = XMVectorSubtract(position, XMLoadFloat3(&layout.position));
-        return VrUi::aim(position, XMLoadFloat3(&ray->direction), insidePanel, placedSurface, full ? layout.scale : 1.f);
+        const auto relative = full ? ray->localTo(layout) : *ray;
+        return VrUi::aim(XMLoadFloat3(&relative.origin), XMLoadFloat3(&relative.direction), insidePanel, placedSurface, full ? layout.scale : 1.f);
     }
 
-    std::optional<XMFLOAT2> readCommands(XrTime time, ViewSettings& view, const VrUi::PanelLayout& layout,
+    std::optional<XMFLOAT2> readCommands(XrTime time, ViewSettings& view, VrUi::MousePointer& mouse, const VrUi::PanelLayout& layout,
                const std::function<VrUi::Surface()>& surface,
                const std::function<void(VrCommand)>& invoke,
                const std::function<void(const VrUi::Pointer&)>& point) {
@@ -320,6 +331,9 @@ struct Vr::State {
             return XR_SUCCEEDED(xrGetActionStateFloat(session, &info, &value)) && value.isActive ? value.currentState : 0.f;
         };
         XrVector2f axis{};
+        float depthAxis = 0;
+        const float elapsed = std::clamp(float(time - lastPointerTime) * 1e-9f, 0.f, .05f);
+        lastPointerTime = time;
         int fileDirection = 0;
         bool horizontalHeld = false;
         std::array<bool, 2> gripPressed{}, selectDown{};
@@ -334,6 +348,7 @@ struct Vr::State {
             XrActionStateGetInfo joyInfo{XR_TYPE_ACTION_STATE_GET_INFO, nullptr, stick, hands[i]};
             XrActionStateVector2f joy{XR_TYPE_ACTION_STATE_VECTOR2F};
             if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &joyInfo, &joy)) && joy.isActive) {
+                if (static_cast<int>(i) == capturedPointer) depthAxis = joy.currentState.y;
                 if (std::abs(joy.currentState.y) > std::abs(axis.y)) axis.y = joy.currentState.y;
                 if (std::abs(joy.currentState.x) > std::abs(axis.x)) axis.x = joy.currentState.x;
             }
@@ -349,6 +364,14 @@ struct Vr::State {
         }
         const bool anyTriggerHeld = triggerHeld[0] || triggerHeld[1];
         const bool activate = confirmPress.update(selectHeld, anyTriggerHeld);
+        if (mouse.down && !backPressed) {
+            restingAim.reset();
+            if (surface() == VrUi::Surface::None) return std::nullopt;
+            return mouse.uv;
+        }
+        if (activate || backPressed || gripPressed[0] || gripPressed[1] ||
+            std::abs(axis.x) > .6f || std::abs(axis.y) > .6f) mouse.active = false;
+        if (!mouse.active) restingAim.reset();
         const bool openedTimeline = !backPressed && surface() == VrUi::Surface::None && activate && anyTriggerHeld;
         if (backPressed) invoke(VrCommand::Back);
         else if (openedTimeline) invoke(VrCommand::Timeline);
@@ -381,7 +404,9 @@ struct Vr::State {
                 const auto ray = panelRay(static_cast<unsigned>(capturedPointer), time);
                 const bool held = captureWithTrigger ? triggerHeld[capturedButton] : selectDown[capturedButton];
                 const auto pointer = pointAtPanel(ray, layout, false);
-                point({pointer, false, held ? VrUi::Trigger::Held : VrUi::Trigger::Released, ray});
+                const float speed = std::copysign(std::max(0.f, std::abs(depthAxis) - .2f) * 1.5f, depthAxis);
+                point({pointer, false, held ? VrUi::Trigger::Held : VrUi::Trigger::Released, ray,
+                    held ? speed * elapsed : 0.f});
                 if (!held) capturedPointer = capturedButton = -1;
                 cursor = pointAtPanel(ray, layout);
             } else {
@@ -392,6 +417,18 @@ struct Vr::State {
                     const auto otherRay = panelRay(other, time);
                     cursor = pointAtPanel(otherRay, layout);
                     if (cursor) { pointingHand = other; ray = otherRay; }
+                }
+                // Ignore tracking jitter from a stationary Touch while the mouse points at the menu.
+                if (mouse.active) {
+                    if (!restingAim || !cursor) restingAim = cursor;
+                    if (cursor && restingAim && (std::abs(cursor->x - restingAim->x) > .04f ||
+                        std::abs(cursor->y - restingAim->y) > .06f)) {
+                        mouse.active = false;
+                        restingAim.reset();
+                    } else {
+                        cursor = mouse.uv;
+                        ray.reset();
+                    }
                 }
                 const bool confirm = activate && !changedMenu;
                 if (confirm && panelSurface == VrUi::Surface::Full) {
@@ -470,6 +507,16 @@ Vr::Vr() : state_(std::make_unique<State>()) {
 Vr::~Vr() = default;
 const LUID& Vr::adapter() const { return state_->requirements.adapterLuid; }
 bool Vr::active() const { return state_->session != XR_NULL_HANDLE; }
+bool Vr::focused() const { return state_->focused; }
+bool Vr::controllerBusy() const { return state_->capturedPointer >= 0 || state_->grabbing >= 0; }
+
+void Vr::rotateVideo(float dx, float dy, bool roll) {
+    auto& q = state_->orientation;
+    const auto delta = roll ? XMQuaternionRotationRollPitchYaw(0, 0, -dx * .006f)
+        : XMQuaternionRotationRollPitchYaw(-dy * .006f, -dx * .006f, 0);
+    XMStoreFloat4(&q, XMQuaternionNormalize(XMQuaternionMultiply(delta, XMLoadFloat4(&q))));
+}
+
 void Vr::close() { state_->close(); }
 void Vr::recenter() {
     state_->pendingCenter = true;
@@ -537,7 +584,7 @@ void Vr::start(Renderer& renderer) {
 }
 
 bool Vr::frame(Renderer& renderer, const Media& media, ViewSettings& view,
-               const VrUi::PanelLayout& panelLayout,
+               const VrUi::PanelLayout& panelLayout, VrUi::MousePointer& mouse,
                const std::function<void(VrCommand)>& input, const std::function<VrUi::Surface()>& surface,
                const std::function<void(const VrUi::Pointer&)>& point,
                const std::function<ID3D11ShaderResourceView*()>& menu) {
@@ -576,7 +623,7 @@ bool Vr::frame(Renderer& renderer, const Media& media, ViewSettings& view,
                     XMStoreFloat4(&s.orientation, XMQuaternionRotationRollPitchYaw(0, heading, 0));
                     s.pendingCenter = false;
                 }
-                auto pointer = s.readCommands(frame.predictedDisplayTime, view, panelLayout, surface, input, point);
+                auto pointer = s.readCommands(frame.predictedDisplayTime, view, mouse, panelLayout, surface, input, point);
                 const auto current = surface();
                 const bool panelPlaced = current != VrUi::Surface::None &&
                     s.placePanel(frame.predictedDisplayTime, current, panelLayout);

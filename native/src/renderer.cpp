@@ -93,6 +93,13 @@ float2 cubeAtlas(float3 ray) {
     float2 inset = float2(3, 2) * .5 / (float2(w, h) * region.xy);
     return (face + clamp(.5 + local * .5, inset, 1 - inset)) / float2(3, 2);
 }
+// The menu mip chain is rebuilt only when its content changes.
+float3 neon(float2 uv, float level) {
+    float3 light = image.SampleLevel(samplerLinear, uv, level).rgb;
+    float3 bright = max(light - float3(.19, .16, .34), 0);
+    float white = min(bright.r, min(bright.g, bright.b));
+    return max(bright - white * .8, 0);
+}
 float4 pixel(Vertex input) : SV_TARGET {
     static const float PI = 3.14159265359;
     static const float4 background = float4(0.035, 0.043, 0.075, 1);
@@ -106,8 +113,11 @@ float4 pixel(Vertex input) : SV_TARGET {
             return display(average * .04);
         }
         float4 color = image.Sample(samplerLinear, input.uv);
+        float3 halo = neon(input.uv, 1.5) * .48 + neon(input.uv, 2.6) * .34 + neon(input.uv, 3.7) * .22;
+        color.rgb += (1 - color.rgb) * halo;
         if (flags.w > 0.0) {
             const float distance = length((input.uv - cameraField.xy) * cameraField.zw);
+            color.rgb += (1 - color.rgb) * float3(.06, .48, .85) * exp2(-distance * distance / 150);
             color.rgb = lerp(color.rgb, float3(.06, .08, .20), 1 - smoothstep(8, 9, distance));
             color.rgb = lerp(color.rgb, float3(.45, .83, 1), 1 - smoothstep(5, 6, distance));
         }

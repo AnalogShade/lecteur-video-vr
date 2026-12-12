@@ -50,6 +50,13 @@ inline void rule(HDC dc, LONG left, LONG right, LONG y, LONG thickness = 2) {
 
 inline void tile(HDC dc, RECT rect, bool focused, bool active = false, bool enabled = true) {
     gradient(dc, rect, focused ? selected : active ? raised : panelColor, background);
+    if (focused && enabled) {
+        RECT rim = rect;
+        for (const auto glow : {RGB(55, 115, 175), RGB(44, 79, 140), RGB(44, 59, 116)}) {
+            InflateRect(&rim, -1, -1);
+            outline(dc, rim, glow);
+        }
+    }
     outline(dc, rect, focused ? accent : active ? violet : edge);
     if (focused || active) {
         fill(dc, {rect.left + 1, rect.top + 1, rect.left + 4, rect.bottom - 1},

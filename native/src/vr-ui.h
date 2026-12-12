@@ -34,6 +34,7 @@ enum class PanelControl { None, Move, Reset, Resize };
 struct PanelLayout {
     XMFLOAT3 position{0, -.12f, -2.f};
     float scale = 1.f;
+    XMFLOAT4 orientation{0, 0, 0, 1};
 };
 constexpr float minPanelScale = .55f;
 constexpr float maxPanelScale = 1.75f;
@@ -42,6 +43,10 @@ inline PanelLayout boundedPanelLayout(PanelLayout layout) {
     auto& p = layout.position;
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(layout.scale))
         return {};
+    const auto q = XMLoadFloat4(&layout.orientation);
+    const float norm = XMVectorGetX(XMQuaternionLengthSq(q));
+    if (!std::isfinite(norm) || norm < .0001f) return {};
+    XMStoreFloat4(&layout.orientation, XMQuaternionNormalize(q));
     p.x = std::clamp(p.x, -1.65f, 1.65f);
     p.y = std::clamp(p.y, -1.2f, 1.3f);
     p.z = std::clamp(p.z, -4.5f, -.65f);
@@ -49,39 +54,96 @@ inline PanelLayout boundedPanelLayout(PanelLayout layout) {
     return layout;
 }
 
-struct PanelRay { XMFLOAT3 origin, direction; };
+inline void resizePanel(PanelLayout& layout, float delta) {
+    const float scale = std::clamp(layout.scale + delta, minPanelScale, maxPanelScale);
+    const auto shift = XMVectorScale(XMVectorSet(panelWidth, panelHeight, 0, 0), (scale - layout.scale) * .5f);
+    XMStoreFloat3(&layout.position, XMVectorAdd(XMLoadFloat3(&layout.position),
+        XMVector3Rotate(shift, XMLoadFloat4(&layout.orientation))));
+    layout.scale = scale;
+}
+
+inline PanelLayout dragMousePanel(PanelLayout layout, PanelControl control, float dx, float dy, unsigned keys) {
+    if (control == PanelControl::Resize) {
+        resizePanel(layout, (dx * width - dy * height) / (width * width + height * height));
+    } else if (keys & (MK_CONTROL | MK_SHIFT)) {
+        const bool ctrl = (keys & MK_CONTROL) != 0;
+        if (ctrl) layout.position.z += dy * .004f;
+        const auto rotation = ctrl ? XMQuaternionRotationRollPitchYaw(0, 0, -dx * .005f)
+            : XMQuaternionRotationRollPitchYaw(dy * .005f, dx * .005f, 0);
+        XMStoreFloat4(&layout.orientation, XMQuaternionMultiply(rotation, XMLoadFloat4(&layout.orientation)));
+    } else {
+        layout.position.x += dx * .002f;
+        layout.position.y -= dy * .002f;
+    }
+    return boundedPanelLayout(layout);
+}
+
+struct MousePointer {
+    XMFLOAT2 uv{.5f, .5f};
+    bool active = false, down = false;
+};
+
+struct PanelRay {
+    XMFLOAT3 origin, direction;
+    XMFLOAT4 orientation{0, 0, 0, 1};
+
+    PanelRay localTo(const PanelLayout& layout) const {
+        const auto inverse = XMQuaternionConjugate(XMLoadFloat4(&layout.orientation));
+        PanelRay result;
+        XMStoreFloat3(&result.origin, XMVector3Rotate(
+            XMVectorSubtract(XMLoadFloat3(&origin), XMLoadFloat3(&layout.position)), inverse));
+        XMStoreFloat3(&result.direction, XMVector3Rotate(XMLoadFloat3(&direction), inverse));
+        XMStoreFloat4(&result.orientation, XMQuaternionMultiply(XMLoadFloat4(&orientation), inverse));
+        return result;
+    }
+
+    std::optional<float> planeDistance() const {
+        if (direction.z >= -.0001f || origin.z <= 0) return std::nullopt;
+        return -origin.z / direction.z;
+    }
+
+    XMVECTOR at(float distance) const {
+        return XMVectorMultiplyAdd(XMLoadFloat3(&direction), XMVectorReplicate(distance), XMLoadFloat3(&origin));
+    }
+};
 
 struct PanelDrag {
     PanelControl control;
     PanelLayout initial;
     float distance;
-    XMFLOAT2 start;
+    XMFLOAT3 start;
+    XMFLOAT4 handInPanel;
 
     static std::optional<PanelDrag> begin(PanelControl control, PanelLayout layout, const PanelRay& ray) {
-        if (ray.direction.z >= -.0001f || ray.origin.z <= layout.position.z) return std::nullopt;
-        const float distance = (layout.position.z - ray.origin.z) / ray.direction.z;
-        return PanelDrag{control, layout, distance, {ray.origin.x + ray.direction.x * distance,
-            ray.origin.y + ray.direction.y * distance}};
+        const auto local = ray.localTo(layout);
+        const auto distance = local.planeDistance();
+        if (!distance) return std::nullopt;
+        XMFLOAT3 start;
+        XMStoreFloat3(&start, local.at(*distance));
+        return PanelDrag{control, layout, *distance, start, local.orientation};
     }
 
-    std::optional<PanelLayout> update(const PanelRay& ray) const {
-        if (ray.direction.z >= -.0001f) return std::nullopt;
+    std::optional<PanelLayout> update(const PanelRay& ray, float depthStep = 0) {
         auto layout = initial;
         if (control == PanelControl::Move) {
-            layout.position.x += ray.origin.x + ray.direction.x * distance - start.x;
-            layout.position.y += ray.origin.y + ray.direction.y * distance - start.y;
-            layout.position.z = ray.origin.z + ray.direction.z * distance;
+            // Keep the grabbed point on the ray and preserve the initial wrist-to-panel rotation.
+            const auto q = XMQuaternionNormalize(XMQuaternionMultiply(
+                XMQuaternionConjugate(XMLoadFloat4(&handInPanel)), XMLoadFloat4(&ray.orientation)));
+            XMStoreFloat4(&layout.orientation, q);
+            const float next = std::clamp(distance + depthStep, .1f, 7.f);
+            XMStoreFloat3(&layout.position, XMVectorSubtract(ray.at(next), XMVector3Rotate(XMLoadFloat3(&start), q)));
+            const float dz = (next - distance) * ray.direction.z;
+            if ((layout.position.z >= -4.5f || dz > 0) && (layout.position.z <= -.65f || dz < 0))
+                distance = next;
         } else {
-            if (ray.origin.z <= initial.position.z) return std::nullopt;
-            const float toPlane = (initial.position.z - ray.origin.z) / ray.direction.z;
-            const float dx = ray.origin.x + ray.direction.x * toPlane - start.x;
-            const float dy = ray.origin.y + ray.direction.y * toPlane - start.y;
-            const float delta = (dx * panelWidth + dy * panelHeight) /
+            const auto local = ray.localTo(initial);
+            const auto toPlane = local.planeDistance();
+            if (!toPlane) return std::nullopt;
+            const auto drag = XMVectorSubtract(local.at(*toPlane), XMLoadFloat3(&start));
+            const auto diagonal = XMVectorSet(panelWidth, panelHeight, 0, 0);
+            const float delta = XMVectorGetX(XMVector3Dot(drag, diagonal)) /
                 (panelWidth * panelWidth + panelHeight * panelHeight);
-            layout.scale = std::clamp(initial.scale + delta, minPanelScale, maxPanelScale);
-            const float change = layout.scale - initial.scale;
-            layout.position.x += change * panelWidth * .5f;
-            layout.position.y += change * panelHeight * .5f;
+            resizePanel(layout, delta);
         }
         return boundedPanelLayout(layout);
     }
@@ -101,6 +163,8 @@ inline RECT quitButtonRect(Surface surface) {
     return surface == Surface::Timeline ? RECT{right - 110, muteTop, right, muteBottom}
         : RECT{right - 130, 546, right, 584};
 }
+
+inline RECT videoFavoriteRect() { return {408, 9, 664, 48}; }
 
 inline float surfaceWidth(Surface surface) { return surface == Surface::Timeline ? timelineWidth : panelWidth; }
 inline int surfacePixels(Surface surface) { return surface == Surface::Timeline ? timelineHeight : height; }
@@ -133,6 +197,7 @@ struct Pointer {
     bool confirm = false;
     Trigger trigger = Trigger::Idle;
     std::optional<PanelRay> panelRay;
+    float depthStep = 0;
 };
 
 inline double timelinePosition(float u) {
